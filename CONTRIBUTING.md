@@ -216,7 +216,8 @@ Three checks back this up:
 1. **The pre-commit hook** (after `make setup`) scans what you're about to commit with
    [gitleaks](https://github.com/gitleaks/gitleaks), in the dev container, using its built-in rules and
    ours in [`.gitleaks.toml`](.gitleaks.toml) (offline tokens and pull secrets). A secret blocks the commit.
-   Files git treats as binary (marked in `.gitattributes`, or containing a NUL byte) are read too.
+   Files git treats as binary (marked in `.gitattributes`, or containing a NUL byte) are read too, except
+   the file types gitleaks skips (see the known limits below).
 2. **CI's `make secrets`** scans every commit of the pull request's history, merge commits included,
    because deleting a secret in a later commit doesn't unpublish it.
 3. **GitHub push protection** rejects pushes containing well-known token formats.
@@ -242,8 +243,8 @@ revoke the secret first, then ask a maintainer to remove it from the history or 
 `.gitleaksignore` file.
 
 Known limits:
-- The hook refuses in a **git worktree**, whose git data is outside what the container can see; use a
-  normal clone.
+- The hook refuses in a **git worktree**, or a clone made with `--shared` or `--reference`, whose git data
+  is partly outside what the container can see; use a normal clone.
 - Only `git commit` runs the hook. `--amend` scans only the new changes, and merges, `cherry-pick`,
   `rebase`, `revert` and `git am` aren't scanned locally; CI scans all of them.
 - A branch created before the hook existed has no `.githooks/`, so git runs no hook there, silently.
@@ -255,9 +256,9 @@ Known limits:
 - If git stops without a message (killed for lack of memory, say), the scan can't tell that it read
   only part of the changes. And a shallow clone (`git clone --depth`) has no older commits for
   `make secrets` to scan; CI fetches the whole history.
-- gitleaks' built-in rules skip some paths without saying so: images, PDFs and other binary formats,
-  `.gitleaks.toml` itself, and Python virtual environments such as `venv/`. Don't keep
-  credentials in such files either.
+- gitleaks' built-in rules skip some paths without saying so: images, PDFs, `.bin`, `.exe` and other
+  binary formats, lock files such as `package-lock.json`, `node_modules/`, `.gitleaks.toml` itself, and
+  Python virtual environments such as `venv/`. Don't keep credentials in such files either.
 - The first commit after `Containerfile` or `requirements-dev.txt` changes rebuilds the dev container
   inside the hook, which takes a few minutes.
 

@@ -44,7 +44,8 @@ log=$tmp/log
 
 # Both scans read `git log -p` output. --text shows the contents of files git treats as binary, which
 # gitleaks would otherwise skip, and the rest stops the repository's settings from hiding contents: a
-# textconv driver, an external diff, color.ui=always, log.showRoot=false (issue #34).
+# textconv driver, color.ui=always, log.showRoot=false (issue #34). `git log` runs no external diff
+# unless asked; --no-ext-diff makes sure.
 read_all="--text --no-textconv --no-ext-diff --no-color --root"
 if [ -n "$staged" ]; then
     # git's staged diff, which gitleaks' --pre-commit mode reads, has no --text. So the index becomes a
