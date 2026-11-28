@@ -2,7 +2,7 @@
 # Scans a git repository for secrets with gitleaks and the project's rules (issue #8).
 # Runs in the dev container, through `make secrets` (CI) and `make secrets-staged` (the pre-commit hook).
 #
-#   scan_secrets.sh --staged REPO   what is staged for the next commit
+#   scan_secrets.sh --staged REPO   what is staged for the next commit, files git treats as binary too
 #   scan_secrets.sh REPO            every commit in the history
 #
 # Exits 0 when gitleaks finished and found nothing, and 1 when it finished and found something,
@@ -18,14 +18,15 @@ cannot_run() {
 }
 
 staged=
-if [ "${1:-}" = "--staged" ]; then staged="--pre-commit --staged"; shift; fi
+if [ "${1:-}" = "--staged" ]; then staged=1; shift; fi
 repo=${1:?usage: scan_secrets.sh [--staged] REPO}
 config="$(dirname "$0")/../.gitleaks.toml"
 
 # The checkout is owned by the host user, not this container's user, and git refuses to read a
 # repository someone else owns unless it is marked safe. core.fsmonitor only speeds up reading the work
 # tree, and a hook set on the host can't run here: git would complain, and the scan stop (issue #42).
-export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
+# A replace ref (`git replace`) swaps a commit for a stand-in, which could already hold a staged token.
+export GIT_NO_REPLACE_OBJECTS=1 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
     GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
 
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 ||
@@ -37,10 +38,40 @@ if [ -n "$staged" ] && [ -n "${GIT_INDEX_FILE:-}" ]; then
     [ -r "$index" ] || cannot_run "can't read the index $GIT_INDEX_FILE"
 fi
 
-# The full scan also reads merge commits' own changes, which a plain `git log -p` leaves out, and
-# (--text) the contents of files git treats as binary, which gitleaks would otherwise skip.
-history="--log-opts=--all --full-history --diff-merges=first-parent --text"
-[ -z "$staged" ] || history=
+tmp=$(mktemp -d) || cannot_run "can't create a temporary folder"
+trap 'rm -rf "$tmp"' EXIT
+log=$tmp/log
+
+# Both scans read `git log -p` output. --text shows the contents of files git treats as binary, which
+# gitleaks would otherwise skip, and the rest stops the repository's settings from hiding contents: a
+# textconv driver, color.ui=always, log.showRoot=false (issue #34). `git log` runs no external diff
+# unless asked; --no-ext-diff makes sure.
+read_all="--text --no-textconv --no-ext-diff --no-color --root"
+if [ -n "$staged" ]; then
+    # git's staged diff, which gitleaks' --pre-commit mode reads, has no --text. So the index becomes a
+    # temporary commit on top of HEAD, and the scan reads that one commit. It's written to $tmp, with
+    # the repository's objects borrowed read-only, since the container can't write to the checkout.
+    objects=$(git -C "$repo" rev-parse --path-format=absolute --git-path objects) ||
+        cannot_run "git can't find the repository's objects"
+    gitdir=$(git -C "$repo" rev-parse --absolute-git-dir) || cannot_run "git can't find the git folder"
+    mkdir "$tmp/objects"
+    export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+    if [ -e "${index:=$gitdir/index}" ]; then
+        cp "$index" "$tmp/index" || cannot_run "can't copy the index $index"
+    fi
+    tree=$(GIT_INDEX_FILE=$tmp/index git -C "$repo" write-tree) ||
+        cannot_run "git can't read the staged files (see above)"
+    parent=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}') || parent=
+    # A name for the temporary commit: the container has no git identity of its own.
+    commit=$(GIT_AUTHOR_NAME=scan GIT_AUTHOR_EMAIL=scan@localhost GIT_COMMITTER_NAME=scan \
+        GIT_COMMITTER_EMAIL=scan@localhost \
+        git -C "$repo" commit-tree ${parent:+-p "$parent"} -m "staged changes" "$tree") ||
+        cannot_run "git can't record the staged files as a commit (see above)"
+    history="--log-opts=$read_all -1 $commit"
+else
+    # The full scan also reads merge commits' own changes, which a plain `git log -p` leaves out.
+    history="--log-opts=--all --full-history --diff-merges=first-parent $read_all"
+fi
 
 # gitleaks reads the changes from git itself. If git complains, gitleaks logs an ERR line, stops
 # reading and still exits 0 (or 1, if it found something first), so its log decides: any ERR line means
@@ -48,11 +79,8 @@ history="--log-opts=--all --full-history --diff-merges=first-parent --text"
 # --platform none: gitleaks would otherwise read the remote's URL to link findings, and log an ERR for
 # one it can't parse (an ssh alias, say), though the scan itself is complete. So findings have no
 # `Link:` line; their commit, file and line are still printed.
-log=$(mktemp) || cannot_run "can't create a temporary file for gitleaks' log"
-trap 'rm -f "$log"' EXIT
 status=0
-# shellcheck disable=SC2086 # $staged is two flags, or none
-gitleaks git $staged ${history:+"$history"} --config "$config" --redact --verbose --no-banner \
+gitleaks git "$history" --config "$config" --redact --verbose --no-banner \
     --no-color --platform none "$repo" 2>"$log" || status=$?
 cat "$log" >&2
 # --no-color applies once gitleaks has read its settings; strip colors from anything logged before.

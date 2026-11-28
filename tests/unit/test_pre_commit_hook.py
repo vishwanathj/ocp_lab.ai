@@ -167,6 +167,37 @@ def test_the_hook_blocks_a_token_committed_without_git_add(repo, how):
     assert commits(repo, env) == "1"
 
 
+@pytest.mark.parametrize("how", ["marked binary", "nul byte"])
+def test_the_hook_blocks_a_token_in_a_file_git_treats_as_binary(repo, how):
+    # git shows no contents for such a file (issue #34); the hook must read it anyway.
+    repo, env = repo
+    setup(repo, env)
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    if how == "marked binary":
+        (repo / ".gitattributes").write_text("*.env binary\n")
+        assert run(repo, env, "git", "add", ".gitattributes").returncode == 0
+        result = commit(repo, env, "creds.env", token_line)
+    else:
+        result = commit(repo, env, "notes.txt", "first line \x00\n" + token_line)
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "0"
+
+
+def test_the_hook_blocks_a_token_in_a_binary_file_committed_with_commit_a(repo):
+    # `git commit -a` stages into a temporary index (GIT_INDEX_FILE), which the scan must read.
+    repo, env = repo
+    setup(repo, env)
+    assert commit(repo, env, "notes.txt", "first line \x00\nclean\n").returncode == 0
+    (repo / "notes.txt").write_text(f"first line \x00\noffline_token: {fake_offline_token()}\n")
+    result = run(repo, env, "git", "commit", "-q", "-a", "-m", "change notes")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "1"
+
+
 def test_the_hook_blocks_a_commit_when_git_reports_a_problem_during_the_scan(repo):
     # gitleaks would say "no leaks found" and exit 0 (issue #42); the hook must block instead.
     repo, env = repo

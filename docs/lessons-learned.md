@@ -18,6 +18,7 @@ The short version. Each links to the entries it came from.
 - Map every acceptance criterion to a test before any code; "no test needed" is the reviewer's call — [L8](#l8).
 - A test that expects a failure must check why it failed; with built-in rules, check your own rule fired — [L11](#l11).
 - A fake must be as limited as what it replaces; run the real thing once. A check that couldn't look must say so — [L12](#l12).
+- Where the tests can do more than the real thing (write where it can't), test the limit; break the fix on purpose to see a test fail — [L16](#l16).
 - Before writing tests, list every form the input takes and every way the tool skips; review the tests before approval — [L13](#l13).
 - A setting a tool accepts isn't a setting it applies; check where it says so (source, logs, a real run) — [L14](#l14).
 - A tool's exit code says what it decided, not whether it saw everything; read its log for errors too — [L15](#l15).
@@ -37,6 +38,14 @@ the entry. A lesson that happens twice must become `Guarded`.
 ## Entries
 
 Newest first. Use the template in [CONTRIBUTING.md](../CONTRIBUTING.md#lessons-learned).
+
+### <a id="l16"></a>L16 · 2026-11-28: A broken fix passed every test because the test repositories could be written to
+**Tags:** Verification · Security · AI — **Status:** Guarded ([test_secret_scan.py](../tests/unit/test_secret_scan.py): `test_the_staged_scan_writes_nothing_into_the_repository` and `test_the_staged_scan_leaves_no_temporary_files`)
+- **Issue:** In [#34](https://github.com/vishwanathj/ocp_lab.ai/issues/34), the staged scan builds a temporary commit of the index. The independent review of the Red tests wrote a trial fix, then broke it on purpose. A version that wrote the temporary commit into the repository's own `.git/objects` passed every test. With the real read-only mount, it blocked every commit (`fatal: git-write-tree: error building trees`). A version that left its temporary folder behind passed too. CodeRabbit then found that the new no-write test compared only file names, so a change in place to `.git/index` or `.git/config` would still pass. This is [L12](#l12)'s lesson again: the test setup allowed what the real container doesn't.
+- **Why it stayed hidden:** the tests build their repositories in a writable temporary folder, and the hook tests' fake engine maps `/work` to one. A write that fails in the container just works there. Nothing asked what the scan leaves behind.
+- **Resolution:** new tests snapshot `.git`, names and contents, before and after a staged scan that passes, blocks or can't run, and require an empty `TMPDIR` afterwards. Both broken fixes, and one that writes to `.git/config`, now fail. The real hook was also run through podman, with the read-only mount, in a scratch clone.
+- **Prevention:** the tests above (Guarded). For a change that writes files, the review breaks the fix on purpose (write in the wrong place, skip the cleanup) and checks that a test fails.
+- **Lesson:** when the tests run somewhere more permissive than the real thing (writable here, read-only there), test the limit directly. And break the fix on purpose to see that a test notices.
 
 ### <a id="l15"></a>L15 · 2026-11-27: gitleaks said "no leaks found" whenever git complained
 **Tags:** Verification · Security · AI — **Status:** Guarded ([test_secret_scan.py](../tests/unit/test_secret_scan.py), [test_pre_commit_hook.py](../tests/unit/test_pre_commit_hook.py): every git problem tested must make the scan exit 2, "scan cannot run")
