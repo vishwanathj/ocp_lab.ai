@@ -345,13 +345,18 @@ def files_under(folder):
     return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
 
 
+def contents_under(folder):
+    # Contents too, so a file changed in place (the index, the config) is caught as well.
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
 @pytest.mark.parametrize("outcome", STAGED_OUTCOMES)
 def test_the_staged_scan_writes_nothing_into_the_repository(repo, outcome):
     commit(repo, "README", "base\n")
     STAGED_OUTCOMES[outcome](repo)
-    before = files_under(repo / ".git")
+    before = files_under(repo / ".git"), contents_under(repo / ".git")
     scan(repo, "--staged")
-    assert files_under(repo / ".git") == before
+    assert (files_under(repo / ".git"), contents_under(repo / ".git")) == before
 
 
 @pytest.mark.parametrize("outcome", STAGED_OUTCOMES)
