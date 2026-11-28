@@ -256,6 +256,102 @@ def test_the_staged_scan_reads_the_index_git_names(repo, tmp_path):
     assert_blocked_by(scan(repo, "--staged", env={"GIT_INDEX_FILE": str(index)}), "offline-token")
 
 
+# On a Mac, the container sees the checkout through a file share that can hand it the copy of a file from
+# a few seconds before (issue #46). So the pre-commit hook sends the index on standard input
+# (--stdin-index) and names the last commit (--head, or `none` before the first one).
+
+def scan_with_index(repo, index, *flags):
+    """A staged scan that reads `index` (bytes) on standard input."""
+    result = subprocess.run([str(SCAN), "--staged", "--stdin-index", *flags, str(repo)], env=GIT_ENV,
+                            input=index, capture_output=True)
+    result.output = (result.stdout + result.stderr).decode(errors="replace")
+    return result
+
+
+def index_with(repo, tmp_path, name, text):
+    """An index with `name` staged on top of .git/index, which stays as it is; returns its bytes."""
+    index = tmp_path / "next-index"
+    if (repo / ".git" / "index").exists():
+        index.write_bytes((repo / ".git" / "index").read_bytes())
+    (repo / name).write_text(text)
+    git(repo, "add", name, env={**GIT_ENV, "GIT_INDEX_FILE": str(index)})
+    return index.read_bytes()
+
+
+def test_the_staged_scan_reads_the_index_on_standard_input(repo, tmp_path):
+    stage(repo, "playbook.yml", "name: clean\n")
+    sent = index_with(repo, tmp_path, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert_passes(scan(repo, "--staged"))  # .git/index holds only the clean file
+    assert_blocked_by(scan_with_index(repo, sent), "offline-token")
+
+
+def test_the_staged_scan_on_standard_input_ignores_the_index_in_the_checkout(repo, tmp_path):
+    # Here .git/index is the stale one, with a token the commit no longer has.
+    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert_passes(scan_with_index(repo, sent))
+
+
+def broken_index(repo):
+    return b"not an index\n"
+
+
+def cut_short(repo):
+    # git reads half an index as an empty one: an error message, but exit 0 and "everything deleted".
+    whole = (repo / ".git" / "index").read_bytes()
+    return whole[:len(whole) // 2]
+
+
+def a_changed_byte(repo):
+    # The first letter of the first file's name (after the 12-byte header and the entry's 62): git reads
+    # the index without checking its checksum, so it would scan another file name.
+    whole = bytearray((repo / ".git" / "index").read_bytes())
+    whole[12 + 62] ^= 1
+    return bytes(whole)
+
+
+@pytest.mark.parametrize("make_index", [lambda repo: b"", broken_index, cut_short, a_changed_byte],
+                         ids=["empty", "not an index", "cut short", "a changed byte"])
+def test_a_staged_scan_with_a_bad_index_on_standard_input_cannot_run(repo, make_index):
+    # .git/index holds a token too, so reading it instead would block (exit 1), not "cannot run".
+    stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    result = scan_with_index(repo, make_index(repo))
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
+
+
+def test_the_staged_scan_compares_with_the_last_commit_it_is_given(repo, tmp_path):
+    # The container's view of the branch is a commit older than the real last one. Compared with that
+    # older one, a token it held, removed since and now brought back, would look unchanged.
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    commit(repo, "vars.yml", token_line)
+    older = git_out(repo, "rev-parse", "HEAD").strip()
+    commit(repo, "vars.yml", "name: clean\n")
+    last = git_out(repo, "rev-parse", "HEAD").strip()
+    sent = index_with(repo, tmp_path, "vars.yml", token_line)
+    git(repo, "update-ref", "refs/heads/main", older)
+    assert_blocked_by(scan_with_index(repo, sent, "--head", last), "offline-token")
+
+
+def test_the_staged_scan_given_no_last_commit_reads_every_staged_file(repo, tmp_path):
+    # The first commit on a new (orphan) branch, while the container still sees the old branch, which
+    # already holds the token.
+    commit(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    assert_blocked_by(scan_with_index(repo, sent, "--head", "none"), "offline-token")
+
+
+@pytest.mark.parametrize("head", ["a commit it doesn't have", "a branch name", "a tree"])
+def test_a_staged_scan_given_a_last_commit_it_cant_use_cannot_run(repo, tmp_path, head):
+    commit(repo, "README", "base\n")
+    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    value = {"a commit it doesn't have": "1" * 40, "a branch name": "main",
+             "a tree": git_out(repo, "rev-parse", "HEAD^{tree}").strip()}[head]
+    result = scan_with_index(repo, sent, "--head", value)
+    assert_cannot_run(result)
+    assert "last commit" in result.output, result.output
+
+
 # Settings in the repository that would hide a file's contents from the scan. Each setup gets the
 # repository before the token's file is added, and returns the file to put it in.
 
@@ -377,6 +473,21 @@ def test_the_staged_scan_needs_no_git_identity(repo):
     result = subprocess.run([str(SCAN), "--staged", str(repo)], env=env, capture_output=True, text=True)
     result.output = result.stdout + result.stderr
     assert_blocked_by(result, "offline-token")
+
+
+@pytest.mark.parametrize("outcome", STAGED_OUTCOMES)
+def test_the_staged_scan_on_standard_input_writes_nothing_and_leaves_nothing(repo, tmp_path, outcome):
+    commit(repo, "README", "base\n")
+    STAGED_OUTCOMES[outcome](repo)
+    sent = (repo / ".git" / "index").read_bytes()
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    before = files_under(repo / ".git"), contents_under(repo / ".git")
+    result = subprocess.run([str(SCAN), "--staged", "--stdin-index", "--head",
+                             git_out(repo, "rev-parse", "HEAD").strip(), str(repo)],
+                            env={**GIT_ENV, "TMPDIR": str(temp)}, input=sent, capture_output=True)
+    assert (files_under(repo / ".git"), contents_under(repo / ".git")) == before
+    assert files_under(temp) == []
 
 
 # The scan refuses to say "no leaks" when it couldn't read anything
