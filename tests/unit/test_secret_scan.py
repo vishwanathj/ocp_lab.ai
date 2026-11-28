@@ -170,14 +170,27 @@ BINARY = {
 }
 
 
-def binary_text(token_line):
-    # The NUL byte is there for "a nul byte"; the other cases make git treat the file as binary anyway.
-    return "first line \x00\n" + token_line
+def binary_text(token_line, nul=True):
+    return ("first line \x00\n" if nul else "first line\n") + token_line
+
+
+def git_out(repo, *args):
+    return subprocess.run(["git", *args], cwd=repo, env=GIT_ENV, capture_output=True, text=True,
+                          check=True).stdout
+
+
+def assert_git_treats_as_binary(repo, name):
+    # numstat shows "-" for the lines added and removed in a file git treats as binary.
+    numstat = git_out(repo, "diff", "--cached", "--numstat", "--", name)
+    assert numstat.startswith("-\t-\t"), numstat
 
 
 def assert_reported_at(result, name, line):
-    assert re.search(rf"^File:\s+{re.escape(name)}$", result.output, re.M), result.output
-    assert re.search(rf"^Line:\s+{line}$", result.output, re.M), result.output
+    # Each fake token is also a JWT, so gitleaks' `jwt` rule reports it too: check the one record.
+    records = result.output.split("\n\n")
+    assert any(re.search(r"^RuleID:\s+offline-token$", r, re.M)
+               and re.search(rf"^File:\s+{re.escape(name)}$", r, re.M)
+               and re.search(rf"^Line:\s+{line}$", r, re.M) for r in records), result.output
 
 
 @pytest.mark.parametrize("how", BINARY)
@@ -185,10 +198,32 @@ def test_a_staged_token_in_a_file_git_treats_as_binary_is_blocked(repo, how):
     make_binary, name = BINARY[how]
     make_binary(repo)
     (repo / name).parent.mkdir(parents=True, exist_ok=True)
-    stage(repo, name, binary_text(f"offline_token: {fake_offline_token()}\n"))
+    # Only "a nul byte" has one, so each other case is binary because of its own setting.
+    stage(repo, name, binary_text(f"offline_token: {fake_offline_token()}\n", nul=how == "a nul byte"))
+    assert_git_treats_as_binary(repo, name)
     result = scan(repo, "--staged")
     assert_blocked_by(result, "offline-token")
     assert_reported_at(result, name, 2)
+
+
+def test_a_token_added_to_a_committed_binary_file_is_reported_at_its_line(repo):
+    commit(repo, "notes.txt", "first line \x00\nsecond line\n")
+    stage(repo, "notes.txt", f"first line \x00\nsecond line\noffline_token: {fake_offline_token()}\n")
+    result = scan(repo, "--staged")
+    assert_blocked_by(result, "offline-token")
+    assert_reported_at(result, "notes.txt", 3)
+
+
+@pytest.mark.parametrize("change", ["another line", "the executable bit"])
+def test_a_clean_change_to_a_binary_file_holding_a_committed_token_is_not_blocked(repo, change):
+    # Only what the commit adds is scanned, in binary files as in text ones.
+    text = binary_text(f"offline_token: {fake_offline_token()}\n")
+    commit(repo, "notes.txt", text)
+    if change == "another line":
+        stage(repo, "notes.txt", text + "third line\n")
+    else:
+        git(repo, "update-index", "--chmod=+x", "notes.txt")
+    assert_passes(scan(repo, "--staged"))
 
 
 def test_a_staged_binary_file_is_blocked_in_a_repository_with_earlier_commits(repo):
@@ -257,6 +292,16 @@ def test_a_setting_that_hides_contents_from_git_doesnt_hide_a_token(repo, mode, 
     assert_blocked_by(scan_in(repo, mode), "offline-token")
 
 
+def test_a_replace_ref_on_head_doesnt_hide_a_staged_token(repo):
+    # `git replace` swaps a commit for another wherever git reads it. Here HEAD's stand-in already
+    # holds the staged token, so a diff against "HEAD" would show nothing new.
+    commit(repo, "playbook.yml", "name: clean\n")
+    stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    stand_in = git_out(repo, "commit-tree", "-m", "stand-in", git_out(repo, "write-tree").strip()).strip()
+    git(repo, "replace", "HEAD", stand_in)
+    assert_blocked_by(scan(repo, "--staged"), "offline-token")
+
+
 # The staged scan reads only what the commit adds, not what's already committed
 
 @pytest.mark.parametrize("name, text", [("vars.yml", "offline_token: {token}\n"),
@@ -286,6 +331,49 @@ def test_a_staged_scan_with_nothing_staged_passes(repo, history):
     assert_passes(scan(repo, "--staged"))
 
 
+# The staged scan writes nothing into the repository, which is mounted read-only in the container
+# (the test repositories here are writable, so a write wouldn't fail), and leaves nothing behind.
+
+STAGED_OUTCOMES = {
+    "passes": lambda repo: stage(repo, "playbook.yml", "name: clean\n"),
+    "blocks": lambda repo: stage(repo, "notes.txt", binary_text(f"offline_token: {fake_offline_token()}\n")),
+    "cannot run": lambda repo: (repo / ".gitattributes").write_text("*.yml -!x\n"),
+}
+
+
+def files_under(folder):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+
+
+@pytest.mark.parametrize("outcome", STAGED_OUTCOMES)
+def test_the_staged_scan_writes_nothing_into_the_repository(repo, outcome):
+    commit(repo, "README", "base\n")
+    STAGED_OUTCOMES[outcome](repo)
+    before = files_under(repo / ".git")
+    scan(repo, "--staged")
+    assert files_under(repo / ".git") == before
+
+
+@pytest.mark.parametrize("outcome", STAGED_OUTCOMES)
+def test_the_staged_scan_leaves_no_temporary_files(repo, tmp_path, outcome):
+    commit(repo, "README", "base\n")
+    STAGED_OUTCOMES[outcome](repo)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    scan(repo, "--staged", env={"TMPDIR": str(temp)})
+    assert files_under(temp) == []
+
+
+def test_the_staged_scan_needs_no_git_identity(repo):
+    # The hook's container has no git user name or email (HOME is elsewhere), and the commit's own
+    # author is none of the scan's business.
+    stage(repo, "notes.txt", binary_text(f"offline_token: {fake_offline_token()}\n"))
+    env = {"HOME": "/nonexistent", "PATH": GIT_ENV["PATH"]}
+    result = subprocess.run([str(SCAN), "--staged", str(repo)], env=env, capture_output=True, text=True)
+    result.output = result.stdout + result.stderr
+    assert_blocked_by(result, "offline-token")
+
+
 # The scan refuses to say "no leaks" when it couldn't read anything
 
 def assert_cannot_run(result):
@@ -311,6 +399,13 @@ def test_a_staged_scan_with_a_missing_index_file_cannot_run(repo):
     # git treats a missing index as "everything deleted" and shows nothing added, so a scan would pass.
     stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
     assert_cannot_run(scan(repo, "--staged", env={"GIT_INDEX_FILE": "/nonexistent/index"}))
+
+
+def test_a_staged_scan_whose_index_names_a_missing_file_cannot_run(repo):
+    # An index entry whose contents git doesn't have, so nothing can be read (or written) from it.
+    stage(repo, "playbook.yml", "name: clean\n")
+    git(repo, "update-index", "--add", "--cacheinfo", f"100644,{'1' * 40},vars.yml")
+    assert_cannot_run(scan(repo, "--staged"))
 
 
 # gitleaks reads the changes from a git command it runs itself. If git writes anything to its error
