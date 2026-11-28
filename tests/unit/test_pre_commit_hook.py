@@ -22,7 +22,7 @@ FILES = ["Makefile", "Containerfile", "requirements-dev.txt", ".gitleaks.toml",
 
 FAKE_ENGINE = '''#!/usr/bin/env python3
 """Fake podman/docker. With FAKE_ENGINE_BROKEN set, every call fails like an engine that can't start."""
-import os, subprocess, sys
+import os, shutil, subprocess, sys
 
 if os.environ.get("FAKE_ENGINE_BROKEN"):
     sys.exit("fake engine: cannot connect to the container service")
@@ -37,8 +37,12 @@ if args[:2] == ["image", "inspect"] or args[0] == "build":
 # git gives a hook variables such as GIT_INDEX_FILE, and a container doesn't inherit them.
 assert args[0] == "run", args
 mounts, env, env_args, i = {}, {"PATH": os.environ["PATH"], "HOME": "/nonexistent"}, [], 1
+stdin = subprocess.DEVNULL  # a container gets the caller's standard input only with -i
 while args[i].startswith("-"):
     if args[i] == "--rm":
+        i += 1
+    elif args[i] == "-i":
+        stdin = None
         i += 1
     elif args[i] == "-v":
         source, target = args[i + 1].split(":")[:2]
@@ -50,6 +54,17 @@ while args[i].startswith("-"):
     else:
         sys.exit(f"fake engine: unknown option {args[i]} in {args}")
 command = args[i + 1:]  # args[i] is the image
+
+# With FAKE_ENGINE_STALE set to a folder, the container sees the checkout the way podman's file share on
+# a Mac can (issue #46): files git has just created are there, but the files it rewrites in place (the
+# index, a branch) are the older copies found in that folder, at the same paths.
+stale = os.environ.get("FAKE_ENGINE_STALE")
+if stale:
+    view = os.path.join(os.path.dirname(stale), "container-view")
+    shutil.rmtree(view, ignore_errors=True)
+    shutil.copytree(mounts["/work"], view, symlinks=True)
+    shutil.copytree(stale, view, dirs_exist_ok=True)
+    mounts["/work"] = view
 
 def local(arg):
     for target, source in mounts.items():
@@ -66,7 +81,7 @@ for arg in env_args:  # mapped after every -v is known
     env[key] = local(value)
 command = [local(a) for a in command]
 os.chdir(mounts["/work"])
-sys.exit(subprocess.run(command, env=env).returncode)
+sys.exit(subprocess.run(command, env=env, stdin=stdin).returncode)
 '''
 
 
@@ -196,6 +211,68 @@ def test_the_hook_blocks_a_token_in_a_binary_file_committed_with_commit_a(repo):
     assert "commit blocked" in result.output
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
     assert commits(repo, env) == "1"
+
+
+# On a Mac, podman's containers see the checkout through a file share, which can hand them the copy of a
+# file from a few seconds before (issue #46). The hook must scan the index and last commit git has now.
+
+def stale_view(repo, *paths):
+    """A folder for FAKE_ENGINE_STALE: today's copies of `paths` (relative to .git), as they are now."""
+    stale = repo.parent / "stale"
+    for path, copy_as in paths:
+        (stale / ".git" / copy_as).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / ".git" / path, stale / ".git" / copy_as)
+    return str(stale)
+
+
+@pytest.mark.parametrize("how", ["commit -a", "git add, then commit"])
+def test_the_hook_blocks_a_token_when_the_container_sees_an_older_index(repo, how):
+    repo, env = repo
+    setup(repo, env)
+    assert commit(repo, env, "vars.yml", "name: clean\n").returncode == 0
+    # The index as the last commit left it, under both names git gives it: `git commit -a` writes
+    # the next one as .git/index.lock.
+    env = {**env, "FAKE_ENGINE_STALE": stale_view(repo, ("index", "index"), ("index", "index.lock"))}
+    (repo / "vars.yml").write_text(f"name: clean\noffline_token: {fake_offline_token()}\n")
+    if how == "commit -a":
+        result = run(repo, env, "git", "commit", "-q", "-a", "-m", "change vars")
+    else:
+        assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+        result = run(repo, env, "git", "commit", "-q", "-m", "change vars")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "1"
+
+
+def test_the_hook_blocks_a_token_when_the_container_sees_an_older_last_commit(repo):
+    # Scanned against an older last commit, a token that it held, then a later commit removed, and this
+    # one brings back, would look unchanged.
+    repo, env = repo
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    assert commit(repo, env, "vars.yml", token_line).returncode == 0  # before the hook is on
+    setup(repo, env)
+    env = {**env, "FAKE_ENGINE_STALE": stale_view(repo, ("refs/heads/main", "refs/heads/main"))}
+    assert commit(repo, env, "vars.yml", "name: clean\n").returncode == 0
+    (repo / "vars.yml").write_text(token_line)
+    result = run(repo, env, "git", "commit", "-q", "-a", "-m", "bring the token back")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "2"
+
+
+def test_the_hook_lets_a_clean_commit_through_when_the_container_sees_older_copies(repo):
+    # Passes today; it guards against a fix that blocks every commit on a Mac.
+    repo, env = repo
+    setup(repo, env)
+    assert commit(repo, env, "vars.yml", "name: clean\n").returncode == 0
+    env = {**env, "FAKE_ENGINE_STALE": stale_view(
+        repo, ("index", "index"), ("index", "index.lock"), ("refs/heads/main", "refs/heads/main"))}
+    (repo / "vars.yml").write_text("name: clean\nlevel: 2\n")
+    result = run(repo, env, "git", "commit", "-q", "-a", "-m", "change vars")
+    assert result.returncode == 0, result.output
+    assert commits(repo, env) == "2"
 
 
 def test_the_hook_blocks_a_commit_when_git_reports_a_problem_during_the_scan(repo):
