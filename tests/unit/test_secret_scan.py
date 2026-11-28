@@ -136,6 +136,156 @@ def test_a_staged_token_is_blocked_in_a_repository_with_earlier_commits(repo):
     assert_blocked_by(scan(repo, "--staged"), "offline-token")
 
 
+# The staged scan reads files git treats as binary (issue #34). git shows no contents for them, so a
+# scan of its diff would find nothing. Each way below makes git treat a file as binary; the setup
+# returns the file to put the token in. The token is on line 2, to check the report points at it.
+
+def attributes(path, line):
+    def setup(repo):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(line + "\n")
+        if not path.startswith(".git/"):
+            git(repo, "add", path)
+    return setup
+
+
+def binary_driver(repo):
+    attributes(".gitattributes", "*.dat diff=raw")(repo)
+    git(repo, "config", "diff.raw.binary", "true")
+
+
+def big_file_threshold(repo):
+    # git treats every file above this size as binary; the default is 512 MiB.
+    git(repo, "config", "core.bigFileThreshold", "10")
+
+
+BINARY = {
+    "marked binary": (attributes(".gitattributes", "*.env binary"), "creds.env"),
+    "marked -diff": (attributes(".gitattributes", "*.dat -diff"), "creds.dat"),
+    "a diff driver marked binary": (binary_driver, "creds.dat"),
+    "marked in a subfolder": (attributes("sub/.gitattributes", "*.env binary"), "sub/creds.env"),
+    "marked in .git/info/attributes": (attributes(".git/info/attributes", "*.env binary"), "creds.env"),
+    "above core.bigFileThreshold": (big_file_threshold, "creds.yml"),
+    "a nul byte": (lambda repo: None, "notes.txt"),
+}
+
+
+def binary_text(token_line):
+    # The NUL byte is there for "a nul byte"; the other cases make git treat the file as binary anyway.
+    return "first line \x00\n" + token_line
+
+
+def assert_reported_at(result, name, line):
+    assert re.search(rf"^File:\s+{re.escape(name)}$", result.output, re.M), result.output
+    assert re.search(rf"^Line:\s+{line}$", result.output, re.M), result.output
+
+
+@pytest.mark.parametrize("how", BINARY)
+def test_a_staged_token_in_a_file_git_treats_as_binary_is_blocked(repo, how):
+    make_binary, name = BINARY[how]
+    make_binary(repo)
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    stage(repo, name, binary_text(f"offline_token: {fake_offline_token()}\n"))
+    result = scan(repo, "--staged")
+    assert_blocked_by(result, "offline-token")
+    assert_reported_at(result, name, 2)
+
+
+def test_a_staged_binary_file_is_blocked_in_a_repository_with_earlier_commits(repo):
+    commit(repo, "playbook.yml", "name: clean\n")
+    stage(repo, "notes.txt", binary_text(f"offline_token: {fake_offline_token()}\n"))
+    assert_blocked_by(scan(repo, "--staged"), "offline-token")
+
+
+def test_a_staged_binary_file_is_blocked_even_if_it_was_cleaned_afterwards(repo):
+    stage(repo, "notes.txt", binary_text(f"offline_token: {fake_offline_token()}\n"))
+    (repo / "notes.txt").write_text("first line \x00\nclean\n")
+    assert_blocked_by(scan(repo, "--staged"), "offline-token")
+
+
+def test_an_unstaged_binary_file_does_not_block_a_clean_commit(repo):
+    stage(repo, "playbook.yml", "name: clean\n")
+    (repo / "notes.txt").write_text(binary_text(f"offline_token: {fake_offline_token()}\n"))  # never staged
+    assert_passes(scan(repo, "--staged"))
+
+
+def test_the_staged_scan_reads_the_index_git_names(repo, tmp_path):
+    # `git commit -a` and `git commit <file>` stage into a temporary index and name it in
+    # GIT_INDEX_FILE; .git/index holds only the clean file here.
+    stage(repo, "playbook.yml", "name: clean\n")
+    index = tmp_path / "other-index"
+    (repo / "notes.txt").write_text(binary_text(f"offline_token: {fake_offline_token()}\n"))
+    git(repo, "add", "notes.txt", env={**GIT_ENV, "GIT_INDEX_FILE": str(index)})
+    (repo / "notes.txt").unlink()
+    assert_passes(scan(repo, "--staged"))
+    assert_blocked_by(scan(repo, "--staged", env={"GIT_INDEX_FILE": str(index)}), "offline-token")
+
+
+# Settings in the repository that would hide a file's contents from the scan. Each setup gets the
+# repository before the token's file is added, and returns the file to put it in.
+
+def textconv_driver(repo):
+    # A textconv driver turns a file into text for diffs, and can show anything, or nothing.
+    attributes(".gitattributes", "*.cfg diff=hide")(repo)
+    git(repo, "config", "diff.hide.textconv", "true")  # `true` prints nothing
+    return "creds.cfg"
+
+
+def color_always(repo):
+    git(repo, "config", "color.ui", "always")
+    return "vars.yml"
+
+
+def no_root_diff(repo):
+    # git log shows no changes for a first commit with this setting; here the token is in the first one.
+    git(repo, "config", "log.showRoot", "false")
+    return "vars.yml"
+
+
+HIDING_SETTINGS = {"a textconv driver": textconv_driver, "color.ui=always": color_always,
+                   "log.showRoot=false": no_root_diff}
+
+
+@pytest.mark.parametrize("setting", HIDING_SETTINGS)
+@pytest.mark.parametrize("mode", ["staged", "full"])
+def test_a_setting_that_hides_contents_from_git_doesnt_hide_a_token(repo, mode, setting):
+    name = HIDING_SETTINGS[setting](repo)
+    if mode == "staged":
+        stage(repo, name, f"offline_token: {fake_offline_token()}\n")
+    else:
+        commit(repo, name, f"offline_token: {fake_offline_token()}\n")
+    assert_blocked_by(scan_in(repo, mode), "offline-token")
+
+
+# The staged scan reads only what the commit adds, not what's already committed
+
+@pytest.mark.parametrize("name, text", [("vars.yml", "offline_token: {token}\n"),
+                                        ("notes.txt", "first line \x00\noffline_token: {token}\n")],
+                         ids=["text file", "binary file"])
+@pytest.mark.parametrize("change", ["delete", "rename"])
+def test_deleting_or_renaming_a_committed_token_is_not_blocked(repo, name, text, change):
+    # Such a commit adds no secret; CI's full scan still finds the one already in the history.
+    commit(repo, name, text.format(token=fake_offline_token()))
+    if change == "delete":
+        git(repo, "rm", "-q", name)
+    else:
+        git(repo, "mv", name, "moved-" + name)
+    assert_passes(scan(repo, "--staged"))
+
+
+def test_a_clean_change_after_a_committed_token_is_not_blocked(repo):
+    commit(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    stage(repo, "playbook.yml", "name: clean\n")
+    assert_passes(scan(repo, "--staged"))
+
+
+@pytest.mark.parametrize("history", ["no commits", "a committed token"])
+def test_a_staged_scan_with_nothing_staged_passes(repo, history):
+    if history == "a committed token":
+        commit(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert_passes(scan(repo, "--staged"))
+
+
 # The scan refuses to say "no leaks" when it couldn't read anything
 
 def assert_cannot_run(result):
