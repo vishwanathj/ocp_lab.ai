@@ -449,16 +449,21 @@ def test_the_hook_ignores_makes_own_settings_in_the_environment(repo, tmp_path, 
         assert commits(repo, env) == "1"
 
 
-def test_make_secrets_staged_ignores_shellflags_in_the_environment(repo):
+@pytest.mark.parametrize("target", ["secrets-staged", "secrets"])
+def test_make_ignores_shellflags_in_the_environment(repo, target):
     # make 4 reads .SHELLFLAGS from the environment, and `-c true` turns every recipe into "do nothing".
     # git runs the hook with /bin/sh: dash (as in the dev container) drops names with a dot, bash (Fedora,
-    # RHEL, Arch) passes them on. So make runs here without a shell in between (review of #48).
+    # RHEL, Arch) passes them on. So make runs here without a shell in between (review of #48). CI runs
+    # `make secrets`, so the token is committed for that one, before the hook is on.
     repo, env = repo
     token_line = f"offline_token: {fake_offline_token()}\n"
-    (repo / "vars.yml").write_text(token_line)
-    assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+    if target == "secrets":
+        assert commit(repo, env, "vars.yml", token_line).returncode == 0
+    else:
+        (repo / "vars.yml").write_text(token_line)
+        assert run(repo, env, "git", "add", "vars.yml").returncode == 0
     env = {**env, ".SHELLFLAGS": "-c true"}
-    result = run(repo, env, "make", "--no-print-directory", "-s", "secrets-staged")
+    result = run(repo, env, "make", "--no-print-directory", "-s", target)
     assert result.returncode != 0
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
 
@@ -469,6 +474,8 @@ def test_the_hook_reads_only_the_projects_makefile(repo, name):
     # request, say) would replace the scan for every clone (review of #48). On a Mac, makefile and
     # Makefile are the same file.
     repo, env = repo
+    if (repo / name).exists():
+        pytest.skip(f"{name} is Makefile on this filesystem")
     setup(repo, env)
     (repo / name).write_text("secrets-staged:\n\t@true\n")
     result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
@@ -476,6 +483,7 @@ def test_the_hook_reads_only_the_projects_makefile(repo, name):
     assert "commit blocked" in result.output
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
     assert commits(repo, env) == "0"
+    assert (repo / name).exists(), "the hook must not delete it: the file is the user's"
 
 
 def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):

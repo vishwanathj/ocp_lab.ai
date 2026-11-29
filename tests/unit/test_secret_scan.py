@@ -384,7 +384,7 @@ def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run
     (None, "is damaged or cut short"),  # the checksum
     ("index.skipHash", "can't read the staged files"),  # git's message while it reads the index
     # git crashes (SHA-1), or reads it and gitleaks reports git's error (SHA-256): no reason to check.
-    ("feature.manyFiles", ""),
+    ("feature.manyFiles", None),
 ])
 def test_a_staged_scan_by_hand_of_an_index_cut_short_where_it_ends_in_zeros_cannot_run(any_repo, setting, why):
     # By hand there is no hash to check (issue #48).
@@ -393,7 +393,8 @@ def test_a_staged_scan_by_hand_of_an_index_cut_short_where_it_ends_in_zeros_cann
     (repo / ".git" / "index").write_bytes(cut)
     result = scan(repo, "--staged")
     assert_cannot_run(result)
-    assert why in result.output, result.output
+    if why:
+        assert why in result.output, result.output
 
 
 def zeros_from_inside_the_last_entry(whole, n):
