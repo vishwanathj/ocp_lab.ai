@@ -291,19 +291,51 @@ def test_the_hook_refuses_in_a_worktree(repo, tmp_path):
     assert "outside this checkout" in result.output, result.output
 
 
-def test_the_hook_refuses_in_a_clone_that_borrows_another_ones_objects(repo, tmp_path):
-    # `git clone --shared` (or `--reference`) keeps reading objects from the other clone, which the
-    # container can't see; trying again wouldn't help, so the hook says why.
+@pytest.mark.parametrize("how", ["--shared", "--reference"])
+def test_the_hook_refuses_in_a_clone_that_borrows_another_ones_objects(repo, tmp_path, how):
+    # Such a clone keeps reading objects from the other one, which the container can't see; trying again
+    # wouldn't help, so the hook says why.
     repo, env = repo
     assert run(repo, env, "git", "add", ".").returncode == 0
     assert run(repo, env, "git", "commit", "-q", "-m", "the hook and its files").returncode == 0
-    clone = tmp_path / "shared"
-    assert run(repo, env, "git", "clone", "-q", "--shared", str(repo), str(clone)).returncode == 0
+    clone = tmp_path / "borrowing"
+    if how == "--shared":
+        args = ["--shared", str(repo)]
+    else:  # borrowing from one clone while cloning another
+        assert run(repo, env, "git", "clone", "-q", str(repo), str(tmp_path / "origin")).returncode == 0
+        args = ["--reference", str(repo), str(tmp_path / "origin")]
+    assert run(repo, env, "git", "clone", "-q", *args, str(clone)).returncode == 0
     setup(clone, env)
     result = commit(clone, env, "playbook.yml", "name: clean\n")
     assert result.returncode != 0
     assert "commit blocked" in result.output
     assert "outside this checkout" in result.output, result.output
+
+
+@pytest.mark.parametrize("where", ["the user's config", "git -c"])
+@pytest.mark.parametrize("staged", ["a token", "a clean file"])
+def test_the_hook_works_with_a_blank_checksum_set_outside_the_repository(repo, where, staged):
+    # feature.manyFiles in ~/.gitconfig, or `git -c index.skipHash=true`: git leaves the index's checksum
+    # blank, and the container, which sees only the checkout, can't tell from the repository's config.
+    repo, env = repo
+    setup(repo, env)
+    assert commit(repo, env, "README", "base\n").returncode == 0
+    if where == "the user's config":
+        (Path(env["HOME"]) / ".gitconfig").write_text("[feature]\n\tmanyFiles = true\n")
+        args = []
+    else:
+        args = ["-c", "index.skipHash=true"]
+    text = f"offline_token: {fake_offline_token()}\n" if staged == "a token" else "name: clean\n"
+    (repo / "vars.yml").write_text(text)
+    assert run(repo, env, "git", *args, "add", "vars.yml").returncode == 0
+    result = run(repo, env, "git", *args, "commit", "-q", "-m", "add vars.yml")
+    if staged == "a token":
+        assert result.returncode != 0
+        assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+        assert commits(repo, env) == "1"
+    else:
+        assert result.returncode == 0, result.output
+        assert commits(repo, env) == "2"
 
 
 def test_the_hook_lets_a_clean_commit_through_after_a_committed_token(repo):

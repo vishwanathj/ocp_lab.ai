@@ -334,10 +334,15 @@ def test_a_staged_scan_with_a_bad_index_on_standard_input_cannot_run(any_repo, m
     assert "standard input" in result.output, result.output
 
 
-def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run(repo):
+@pytest.mark.parametrize("setting", [None, "index.skipHash", "feature.manyFiles"])
+def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run(any_repo, setting):
     # With index.skipHash, git writes zeros in place of the checksum. An index cut short inside a run of
     # zeros (an entry with no file times, as `update-index --cacheinfo` or a merge writes) ends the same
-    # way, but its last file, the one with the token here, is gone.
+    # way, but its last file, the one with the token here, is gone. Where a setting says the checksum is
+    # blank, only git's message while it reads the index gives the cut away.
+    repo = any_repo
+    if setting:
+        git(repo, "config", setting, "true")
     commit(repo, "README", "base\n")
     (repo / "token.txt").write_text(f"offline_token: {fake_offline_token()}\n")
     blob = git_out(repo, "hash-object", "-w", "token.txt").strip()
@@ -345,10 +350,14 @@ def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run
     git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},zz_token.yml")
     whole = (repo / ".git" / "index").read_bytes()
     n = hash_size(repo)
-    cut = max(k for k in range(13 + n, len(whole) - n) if whole[k - n:k] == bytes(n))
-    result = scan_with_index(repo, whole[:cut])
-    assert_cannot_run(result)
-    assert "standard input" in result.output, result.output
+    # A cut inside the token's own entry: one further on (feature.manyFiles adds an extension after the
+    # entries) leaves every file whole, and the token is found. Where no run of zeros there is long
+    # enough, the zeros are added. git may notice only later, while gitleaks reads the changes; either
+    # way, the scan can't run.
+    end = whole.index(b"zz_token.yml")
+    cuts = [k for k in range(13 + n, end) if whole[k - n:k] == bytes(n)]
+    sent = whole[:max(cuts)] if cuts else whole[:end] + bytes(n)
+    assert_cannot_run(scan_with_index(repo, sent))
 
 
 @pytest.mark.parametrize("setting", ["index.skipHash", "feature.manyFiles"])
@@ -367,6 +376,42 @@ def test_the_staged_scan_reads_an_index_without_a_checksum(any_repo, tmp_path, s
         assert_blocked_by(result, "offline-token")
     else:
         assert_passes(result)
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on"])
+def test_the_staged_scan_reads_an_index_without_a_checksum_whatever_true_is_written_as(repo, tmp_path, value):
+    git(repo, "config", "index.skipHash", value)
+    commit(repo, "README", "base\n")
+    sent = index_with(repo, tmp_path, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert_blocked_by(scan_with_index(repo, sent), "offline-token")
+
+
+def test_index_skiphash_false_overrides_feature_manyfiles(repo, tmp_path):
+    # git then writes a checksum, so an index whose checksum is zeros is damaged.
+    git(repo, "config", "feature.manyFiles", "true")
+    git(repo, "config", "index.skipHash", "false")
+    commit(repo, "README", "base\n")
+    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    n = hash_size(repo)
+    assert sent[-n:] != bytes(n), "git left the checksum blank after all"
+    result = scan_with_index(repo, sent[:-n] + bytes(n))
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
+
+
+@pytest.mark.parametrize("hook_says", ["blank", "kept"])
+def test_the_staged_scan_takes_the_hooks_word_on_whether_the_checksum_is_blank(repo, tmp_path, hook_says):
+    # The repository's own config says nothing here: the setting is in the user's config, or given with
+    # `git -c`, which the container can't see. The hook asks git on the host and passes the answer.
+    commit(repo, "README", "base\n")
+    sent = index_with(repo, tmp_path, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    n = hash_size(repo)
+    blank = sent[:-n] + bytes(n)
+    result = scan_with_index(repo, blank, "--checksum", hook_says)
+    if hook_says == "blank":
+        assert_blocked_by(result, "offline-token")
+    else:
+        assert_cannot_run(result)
 
 
 def test_the_staged_scan_compares_with_the_last_commit_it_is_given(repo, tmp_path):
