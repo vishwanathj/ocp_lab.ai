@@ -5,9 +5,10 @@
 #   scan_secrets.sh --staged REPO   what is staged for the next commit, files git treats as binary too
 #   scan_secrets.sh REPO            every commit in the history
 #
-# The pre-commit hook adds --stdin-index (the index comes on standard input, not from REPO) and
+# The pre-commit hook adds --stdin-index (the index comes on standard input, not from REPO),
 # --head COMMIT, the full ID of the last commit, or none before the first: on a Mac, the container's
-# view of REPO can lag a few seconds behind (issue #46).
+# view of REPO can lag a few seconds behind (issue #46). And --checksum blank when git's settings on
+# the host (any config, `git -c` too) leave the index's checksum blank, or kept when they don't.
 #
 # Exits 0 when gitleaks finished and found nothing, and 1 when it finished and found something,
 # printing each finding with the secret redacted: CI logs are public. In every other case it says "scan
@@ -21,17 +22,18 @@ cannot_run() {
     exit 2
 }
 
-staged='' stdin_index='' head=''
+staged='' stdin_index='' head='' checksum=''
 while :; do
     case ${1:-} in
         --staged) staged=1 ;;
         --stdin-index) stdin_index=1 ;;
         --head) head=${2:?--head needs a commit ID, or none}; shift ;;
+        --checksum) checksum=${2:?--checksum needs blank or kept}; shift ;;
         *) break ;;
     esac
     shift
 done
-repo=${1:?usage: scan_secrets.sh [--staged [--stdin-index] [--head COMMIT|none]] REPO}
+repo=${1:?usage: scan_secrets.sh [--staged [--stdin-index] [--head COMMIT|none] [--checksum blank|kept]] REPO}
 config="$(dirname "$0")/../.gitleaks.toml"
 
 # The checkout is owned by the host user, not this container's user, and git refuses to read a
@@ -74,21 +76,34 @@ if [ -n "$staged" ]; then
     elif [ -e "${index:=$gitdir/index}" ]; then
         cp "$index" "$tmp/index" || cannot_run "can't copy the index $index"
     fi
-    # git doesn't check the index's own checksum when it reads it, and takes half an index for an empty
-    # one, "everything deleted". So the scan checks it, unless index.skipHash left it blank.
+    # git doesn't check the index's own checksum when it reads it, and reads a cut-short index as the
+    # entries before the cut. So the scan checks the checksum, unless git's settings leave it blank
+    # (zeros), and any message from git while it reads the index means it can't run.
     if [ -e "$tmp/index" ]; then  # before the first `git add`, there is none
         format=$(git -C "$repo" rev-parse --show-object-format) || cannot_run "git can't tell the hash format"
         case $format in sha1) n=20 ;; *) n=32 ;; esac
         size=$(wc -c <"$tmp/index")
         want=$(tail -c "$n" "$tmp/index" | od -An -v -tx1 | tr -d ' \n')
         case $want in
-            *[!0]*) have=$(head -c $((size - n)) "$tmp/index" | "${format}sum" | cut -d' ' -f1)
-                    [ "$have" = "$want" ] ||
-                        cannot_run "the index${stdin_index:+ on standard input} is damaged or cut short" ;;
+            *[!0]*) have=$(head -c $((size - n)) "$tmp/index" | "${format}sum" | cut -d' ' -f1) ;;
+            # The hook says; run by hand, the repository's config does. feature.manyFiles turns
+            # index.skipHash on, unless it is set.
+            *) if [ -z "$checksum" ] && [ "$(git -C "$repo" config --type=bool index.skipHash ||
+                       git -C "$repo" config --type=bool feature.manyFiles)" = true ]; then
+                   checksum=blank
+               fi
+               have=
+               if [ "$checksum" = blank ]; then have=$want; fi ;;
         esac
+        [ "$have" = "$want" ] ||
+            cannot_run "the index${stdin_index:+ on standard input} is damaged or cut short"
     fi
-    tree=$(GIT_INDEX_FILE=$tmp/index git -C "$repo" write-tree) ||
+    failed=
+    tree=$(GIT_INDEX_FILE=$tmp/index git -C "$repo" write-tree 2>"$tmp/err") || failed=1
+    if [ -n "$failed" ] || [ -s "$tmp/err" ]; then
+        cat "$tmp/err" >&2
         cannot_run "git can't read the staged files${stdin_index:+ in the index on standard input} (see above)"
+    fi
     # The hook names the last commit, which the container may not see yet; a branch name could be stale.
     case $head in
         "") parent=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}') || parent= ;;

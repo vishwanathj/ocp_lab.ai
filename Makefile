@@ -34,11 +34,16 @@ test: image ## Run the unit tests in the dev container
 secrets: image ## Scan every commit for secrets (CI runs this)
 	$(RUN) tools/scan_secrets.sh /work
 
-# The pre-commit hook sends the index on standard input (STDIN_INDEX=1) and names the last commit
-# (HEAD_COMMIT, or none), since the container's view of the checkout can lag behind (issue #46).
-secrets-staged: RUN_OPTS = $(if $(STDIN_INDEX),-i)
+# The pre-commit hook sends the index on standard input (STDIN_INDEX=1), names the last commit
+# (HEAD_COMMIT, or none) and says whether git left the index's checksum blank (CHECKSUM), since the
+# container's view of the checkout can lag behind (issue #46). Only on make's command line: from the
+# environment, an old HEAD_COMMIT could hide a token.
+hook-opt = $(if $(filter command line,$(origin $(1))),$($(1)))
+secrets-staged: RUN_OPTS = $(if $(call hook-opt,STDIN_INDEX),-i)
 secrets-staged: image ## Scan what is staged for the next commit (the pre-commit hook runs this)
-	@$(RUN) tools/scan_secrets.sh --staged $(if $(STDIN_INDEX),--stdin-index) $(if $(HEAD_COMMIT),--head $(HEAD_COMMIT)) /work
+	@$(RUN) tools/scan_secrets.sh --staged $(if $(call hook-opt,STDIN_INDEX),--stdin-index) \
+	  $(if $(call hook-opt,HEAD_COMMIT),--head $(call hook-opt,HEAD_COMMIT)) \
+	  $(if $(call hook-opt,CHECKSUM),--checksum $(call hook-opt,CHECKSUM)) /work
 
 # Maintainers only; needs the GitHub CLI on the host. Options: PR=N (must match the branch's PR),
 # DRY_RUN=1 (print the message, merge nothing), ALLOW_SKIPPED_REVIEW=1 (merge although CodeRabbit didn't review).

@@ -18,11 +18,20 @@ blocked() {
 index=${GIT_INDEX_FILE:-.git/index}
 [ -r "$index" ] || blocked "can't read the index $index"
 head=$(git rev-parse -q --verify 'HEAD^{commit}') || head=none
-# The container sees only this checkout; a worktree keeps its git data elsewhere.
+# Whether git left the index's checksum blank: the container sees only the repository's config, not
+# the user's, nor `git -c`. feature.manyFiles turns index.skipHash on, unless it is set.
+checksum=kept
+if [ "$(git config --type=bool index.skipHash || git config --type=bool feature.manyFiles)" = true ]; then
+    checksum=blank
+fi
+# The container sees only this checkout. A worktree keeps its git data elsewhere, and a clone made with
+# --shared or --reference reads objects from another clone.
+outside="the git data is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)"
 case $(git rev-parse --path-format=absolute --git-common-dir) in
     "$(pwd -P)"/*) ;;
-    *) blocked "the git data is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)" ;;
+    *) blocked "$outside" ;;
 esac
+[ ! -e "$(git rev-parse --git-path objects/info/alternates)" ] || blocked "$outside"
 
-make --no-print-directory -s secrets-staged STDIN_INDEX=1 HEAD_COMMIT="$head" <"$index" ||
+make --no-print-directory -s secrets-staged STDIN_INDEX=1 HEAD_COMMIT="$head" CHECKSUM=$checksum <"$index" ||
     blocked "the secret scan found a secret or could not run (see above)."
