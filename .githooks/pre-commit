@@ -12,18 +12,17 @@ blocked() {
 }
 
 # git names the index this commit will record in GIT_INDEX_FILE: .git/index, or a temporary one for
-# `git commit -a` and `git commit <file>`. The container sees this checkout at /work, so translate
-# the path; an index outside the checkout (a git worktree, for example) can't be scanned.
+# `git commit -a` and `git commit <file>`. The container sees this checkout through a file share,
+# which on a Mac can still hand it the copy of the index or the branch from a few seconds before
+# (issue #46). So the hook sends the index on standard input, and names the last commit.
 index=${GIT_INDEX_FILE:-.git/index}
-case $index in
-    /*) dir=$(cd "$(dirname "$index")" && pwd -P) || blocked "can't find the index $index"
-        index=$dir/$(basename "$index") ;;
-    *)  index=$(pwd -P)/$index ;;
-esac
-case $index in
-    "$(pwd -P)"/*) index=/work/${index#"$(pwd -P)"/} ;;
-    *) blocked "the index $index is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)" ;;
+[ -r "$index" ] || blocked "can't read the index $index"
+head=$(git rev-parse -q --verify 'HEAD^{commit}') || head=none
+# The container sees only this checkout; a worktree keeps its git data elsewhere.
+case $(git rev-parse --path-format=absolute --git-common-dir) in
+    "$(pwd -P)"/*) ;;
+    *) blocked "the git data is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)" ;;
 esac
 
-make --no-print-directory -s secrets-staged GIT_INDEX="$index" ||
+make --no-print-directory -s secrets-staged STDIN_INDEX=1 HEAD_COMMIT="$head" <"$index" ||
     blocked "the secret scan found a secret or could not run (see above)."

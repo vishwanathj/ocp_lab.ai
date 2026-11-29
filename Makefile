@@ -34,10 +34,11 @@ test: image ## Run the unit tests in the dev container
 secrets: image ## Scan every commit for secrets (CI runs this)
 	$(RUN) tools/scan_secrets.sh /work
 
-# GIT_INDEX: the index to scan, as the container sees it; the pre-commit hook passes it (issue #8).
-secrets-staged: RUN_OPTS = $(if $(GIT_INDEX),-e GIT_INDEX_FILE=$(GIT_INDEX))
+# The pre-commit hook sends the index on standard input (STDIN_INDEX=1) and names the last commit
+# (HEAD_COMMIT, or none), since the container's view of the checkout can lag behind (issue #46).
+secrets-staged: RUN_OPTS = $(if $(STDIN_INDEX),-i)
 secrets-staged: image ## Scan what is staged for the next commit (the pre-commit hook runs this)
-	@$(RUN) tools/scan_secrets.sh --staged /work
+	@$(RUN) tools/scan_secrets.sh --staged $(if $(STDIN_INDEX),--stdin-index) $(if $(HEAD_COMMIT),--head $(HEAD_COMMIT)) /work
 
 # Maintainers only; needs the GitHub CLI on the host. Options: PR=N (must match the branch's PR),
 # DRY_RUN=1 (print the message, merge nothing), ALLOW_SKIPPED_REVIEW=1 (merge although CodeRabbit didn't review).
