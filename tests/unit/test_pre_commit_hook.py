@@ -407,6 +407,48 @@ def test_make_secrets_staged_by_hand_ignores_the_hooks_settings_in_the_environme
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
 
 
+# make reads its options from these variables in the environment, and git passes the caller's
+# environment on to the hook: say, a `git commit` in a recipe of `make -i` (issue #48). Each one below let
+# a token through: i, -i and --ignore-errors ignore the scan's failure, n and t skip the scan, and a
+# variable (on its own, or with e from the environment) replaces the Makefile's way of running it.
+# GNUMAKEFLAGS needs make 4, as in the dev container (a Mac has 3.81). MFLAGS and MAKELEVEL let nothing
+# through today, but make sets them for every command it runs.
+MAKE_SETTINGS = {
+    "MAKEFLAGS=i": {"MAKEFLAGS": "i"},
+    "MAKEFLAGS=-i": {"MAKEFLAGS": "-i"},
+    "MAKEFLAGS=--ignore-errors": {"MAKEFLAGS": "--ignore-errors"},
+    "MAKEFLAGS=n": {"MAKEFLAGS": "n"},
+    "MAKEFLAGS=t": {"MAKEFLAGS": "t"},
+    "a variable in MAKEFLAGS": {"MAKEFLAGS": "RUN=true"},
+    "MAKEFLAGS=e, with a variable": {"MAKEFLAGS": "e", "RUN": "true"},
+    "GNUMAKEFLAGS=i": {"GNUMAKEFLAGS": "i"},
+    "MFLAGS=-i": {"MFLAGS": "-i"},
+    "MAKEFILES": {"MAKEFILES": "{extra}"},
+    "MAKELEVEL": {"MAKELEVEL": "1"},
+}
+
+
+@pytest.mark.parametrize("setting", MAKE_SETTINGS)
+@pytest.mark.parametrize("staged", ["a token", "a clean file"])
+def test_the_hook_ignores_makes_own_settings_in_the_environment(repo, tmp_path, setting, staged):
+    # The clean file shows the hook clears them rather than refusing to run with them set.
+    repo, env = repo
+    setup(repo, env)
+    extra = tmp_path / "extra.mk"  # what MAKEFILES names, read before the Makefile
+    extra.write_text("override RUN = true\n")
+    env = {**env, **{k: v.format(extra=extra) for k, v in MAKE_SETTINGS[setting].items()}}
+    if staged == "a token":
+        result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+        assert result.returncode != 0
+        assert "commit blocked" in result.output
+        assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+        assert commits(repo, env) == "0"
+    else:
+        result = commit(repo, env, "vars.yml", "name: clean\n")
+        assert result.returncode == 0, result.output
+        assert commits(repo, env) == "1"
+
+
 def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):
     # 2,000 files make an index of about 150 KiB, more than a pipe passes at once (64 KiB on Linux):
     # all of it must reach the scan, or every commit in a larger repository would be blocked.
