@@ -226,8 +226,9 @@ Three checks back this up:
 - **A secret was found.** gitleaks prints the file, line and rule, with the secret itself hidden. Remove it
   and commit again. In the hook's report, `Commit:` is a temporary commit of what you staged, which isn't
   in your repository. If it's a false positive, end that line with `# gitleaks:allow` and say why in the PR.
-- **The scan couldn't run.** podman isn't working; git couldn't read the repository; git reported a
-  problem while the changes were read, such as a mistake in `.gitattributes` (git's message is shown
+- **The scan couldn't run.** podman isn't working; git couldn't read the repository, or the index
+  the hook sent was damaged; the container can't see your last commit yet (on a Mac, try again in a few
+  seconds); git reported a problem while the changes were read, such as a mistake in `.gitattributes` (git's message is shown
   after `[git]`); or gitleaks itself failed, or didn't report that it finished. The hook *fails closed*:
   it blocks rather than guess. Fix the cause and commit again. CI's `make secrets` fails the same way.
 
@@ -243,8 +244,18 @@ revoke the secret first, then ask a maintainer to remove it from the history or 
 `.gitleaksignore` file.
 
 Known limits:
-- The hook refuses in a **git worktree**, or a clone made with `--shared` or `--reference`, whose git data
-  is partly outside what the container can see; use a normal clone.
+- The hook refuses wherever the git data is partly outside the checkout, which is all the container can
+  see: a **git worktree**, a clone made with `--shared`, `--reference` or `--separate-git-dir`, and a
+  submodule. Use a normal clone.
+- With `index.skipHash` or `feature.manyFiles` on, git leaves the index's checksum blank, and can read a
+  damaged index without a word. The hook sends git's hash of the index with it, so damage on the way is
+  caught; `make secrets-staged` run by hand has no such hash, and may scan a damaged index (on a Mac,
+  one read through the file share) and miss a token.
+- On a Mac, podman's containers see the checkout through a file share that can lag a few seconds behind.
+  The hook sends the index and names the last commit itself
+  ([#46](https://github.com/vishwanathj/ocp_lab.ai/issues/46)), but `make secrets` and
+  `make secrets-staged` run by hand right after a commit may scan an older copy, and a change to
+  `.gitleaks.toml` may take a few seconds to apply. CI runs on Linux, where this doesn't happen.
 - Only `git commit` runs the hook. `--amend` scans only the new changes, and merges, `cherry-pick`,
   `rebase`, `revert` and `git am` aren't scanned locally; CI scans all of them.
 - A branch created before the hook existed has no `.githooks/`, so git runs no hook there, silently.

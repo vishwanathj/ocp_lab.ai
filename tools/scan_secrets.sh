@@ -5,6 +5,11 @@
 #   scan_secrets.sh --staged REPO   what is staged for the next commit, files git treats as binary too
 #   scan_secrets.sh REPO            every commit in the history
 #
+# The pre-commit hook adds --stdin-index (the index comes on standard input, not from REPO) with
+# --index-hash HASH, git's hash of the bytes it sends, and --head COMMIT, the full ID of the last
+# commit, or none before the first: on a Mac, the container's view of REPO can lag a few seconds
+# behind (issue #46).
+#
 # Exits 0 when gitleaks finished and found nothing, and 1 when it finished and found something,
 # printing each finding with the secret redacted: CI logs are public. In every other case it says "scan
 # cannot run" and exits 2, because gitleaks itself would often report no leaks and exit 0: git can't
@@ -17,10 +22,21 @@ cannot_run() {
     exit 2
 }
 
-staged=
-if [ "${1:-}" = "--staged" ]; then staged=1; shift; fi
-repo=${1:?usage: scan_secrets.sh [--staged] REPO}
+staged='' stdin_index='' index_hash='' head=''
+while :; do
+    case ${1:-} in
+        --staged) staged=1 ;;
+        --stdin-index) stdin_index=1 ;;
+        --head) head=${2:?--head needs a commit ID, or none}; shift ;;
+        --index-hash) index_hash=${2:?--index-hash needs the hash of the index}; shift ;;
+        *) break ;;
+    esac
+    shift
+done
+repo=${1:?usage: scan_secrets.sh [--staged [--stdin-index --index-hash HASH] [--head COMMIT|none]] REPO}
 config="$(dirname "$0")/../.gitleaks.toml"
+[ -z "$index_hash" ] || [ -n "$stdin_index" ] ||
+    cannot_run "--index-hash is the hash of the index on standard input, which needs --stdin-index"
 
 # The checkout is owned by the host user, not this container's user, and git refuses to read a
 # repository someone else owns unless it is marked safe. core.fsmonitor only speeds up reading the work
@@ -56,12 +72,54 @@ if [ -n "$staged" ]; then
     gitdir=$(git -C "$repo" rev-parse --absolute-git-dir) || cannot_run "git can't find the git folder"
     mkdir "$tmp/objects"
     export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
-    if [ -e "${index:=$gitdir/index}" ]; then
+    if [ -n "$stdin_index" ]; then
+        cat >"$tmp/index" || cannot_run "can't read the index on standard input"
+        [ -s "$tmp/index" ] || cannot_run "the index on standard input is empty"
+        # The hook's hash shows these are the bytes it read on the host, damaged or not on the way.
+        [ -n "$index_hash" ] || cannot_run "no hash came with the index on standard input"
+        [ "$(git -C "$repo" hash-object --stdin <"$tmp/index")" = "$index_hash" ] ||
+            cannot_run "the index on standard input doesn't match the hash the hook sent"
+    elif [ -e "${index:=$gitdir/index}" ]; then
         cp "$index" "$tmp/index" || cannot_run "can't copy the index $index"
     fi
-    tree=$(GIT_INDEX_FILE=$tmp/index git -C "$repo" write-tree) ||
-        cannot_run "git can't read the staged files (see above)"
-    parent=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}') || parent=
+    # git doesn't check the index's own checksum when it reads it, and reads a cut-short index as the
+    # entries before the cut. So the scan checks the checksum, unless git's settings left it blank
+    # (zeros), and any message from git while it reads the index means it can't run. Run by hand, a
+    # damaged index whose checksum is blank can go unnoticed (see CONTRIBUTING, Secrets).
+    if [ -e "$tmp/index" ]; then  # before the first `git add`, there is none
+        format=$(git -C "$repo" rev-parse --show-object-format) || cannot_run "git can't tell the hash format"
+        case $format in sha1) n=20 ;; *) n=32 ;; esac
+        size=$(wc -c <"$tmp/index")
+        want=$(tail -c "$n" "$tmp/index" | od -An -v -tx1 | tr -d ' \n')
+        case $want in
+            *[!0]*) have=$(head -c $((size - n)) "$tmp/index" | "${format}sum" | cut -d' ' -f1) ;;
+            # From the hook, its hash already vouches for the bytes. Run by hand, only the repository's
+            # config can say: feature.manyFiles turns index.skipHash on, unless it is set.
+            *) have=
+               if [ -n "$stdin_index" ] || [ "$(git -C "$repo" config --type=bool index.skipHash ||
+                       git -C "$repo" config --type=bool feature.manyFiles)" = true ]; then
+                   have=$want
+               fi ;;
+        esac
+        [ "$have" = "$want" ] ||
+            cannot_run "the index${stdin_index:+ on standard input} is damaged or cut short"
+    fi
+    failed=
+    tree=$(GIT_INDEX_FILE=$tmp/index git -C "$repo" write-tree 2>"$tmp/err") || failed=1
+    if [ -n "$failed" ] || [ -s "$tmp/err" ]; then
+        cat "$tmp/err" >&2
+        cannot_run "git can't read the staged files${stdin_index:+ in the index on standard input} (see above)"
+    fi
+    # The hook names the last commit, which the container may not see yet; a branch name could be stale.
+    case $head in
+        "") parent=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}') || parent= ;;
+        none) parent= ;;
+        *) parent=
+           if printf '%s\n' "$head" | grep -qxE '[0-9a-f]{40}|[0-9a-f]{64}'; then
+               parent=$(git -C "$repo" rev-parse -q --verify "$head^{commit}") || parent=
+           fi
+           [ -n "$parent" ] || cannot_run "the container can't see the last commit $head; try again" ;;
+    esac
     # A name for the temporary commit: the container has no git identity of its own.
     commit=$(GIT_AUTHOR_NAME=scan GIT_AUTHOR_EMAIL=scan@localhost GIT_COMMITTER_NAME=scan \
         GIT_COMMITTER_EMAIL=scan@localhost \

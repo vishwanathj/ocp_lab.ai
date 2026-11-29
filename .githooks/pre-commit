@@ -12,18 +12,23 @@ blocked() {
 }
 
 # git names the index this commit will record in GIT_INDEX_FILE: .git/index, or a temporary one for
-# `git commit -a` and `git commit <file>`. The container sees this checkout at /work, so translate
-# the path; an index outside the checkout (a git worktree, for example) can't be scanned.
+# `git commit -a` and `git commit <file>`. The container sees this checkout through a file share,
+# which on a Mac can still hand it the copy of the index or the branch from a few seconds before
+# (issue #46). So the hook sends the index on standard input, and names the last commit.
 index=${GIT_INDEX_FILE:-.git/index}
-case $index in
-    /*) dir=$(cd "$(dirname "$index")" && pwd -P) || blocked "can't find the index $index"
-        index=$dir/$(basename "$index") ;;
-    *)  index=$(pwd -P)/$index ;;
+[ -r "$index" ] || blocked "can't read the index $index"
+head=$(git rev-parse -q --verify 'HEAD^{commit}') || head=none
+# git's hash of the index, so the scan can tell it got exactly these bytes: with index.skipHash, the
+# index has no checksum of its own, and git can read a damaged one without a word.
+index_hash=$(git hash-object --stdin <"$index") || blocked "can't read the index $index"
+# The container sees only this checkout. A worktree keeps its git data elsewhere, and a clone made with
+# --shared or --reference reads objects from another clone.
+outside="the git data is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)"
+case $(git rev-parse --path-format=absolute --git-common-dir) in
+    "$(pwd -P)"/*) ;;
+    *) blocked "$outside" ;;
 esac
-case $index in
-    "$(pwd -P)"/*) index=/work/${index#"$(pwd -P)"/} ;;
-    *) blocked "the index $index is outside this checkout, so the scan can't read it (see CONTRIBUTING, Secrets)" ;;
-esac
+[ ! -e "$(git rev-parse --git-path objects/info/alternates)" ] || blocked "$outside"
 
-make --no-print-directory -s secrets-staged GIT_INDEX="$index" ||
+make --no-print-directory -s secrets-staged STDIN_INDEX=1 HEAD_COMMIT="$head" INDEX_HASH="$index_hash" <"$index" ||
     blocked "the secret scan found a secret or could not run (see above)."
