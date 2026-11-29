@@ -45,7 +45,8 @@ found after that cost another round of review, so before writing them:
   ignores, and for cases where it finds nothing and still reports success. Test each one.
 - **Get the tests reviewed before they're approved,** by a second person or an independent agent. Ask
   them whether any test could pass for the wrong reason, and what input it doesn't cover. CodeRabbit
-  reviews later, once the fix is in (see [Merging](#merging)): Red tests fail on purpose.
+  reviews later, once the fix is in (see [Merging](#merging)): Red tests fail on purpose, so its
+  comments on them only restate the fix.
 
 ## Setting up
 
@@ -111,7 +112,7 @@ Each role is described in more detail when it is first needed in the project.
   self-reviewing against the PR template's checklist, and **only when CI is green**. The override
   replaces the missing approval, never a failing check. When a second maintainer joins, every PR gets
   a real approval; [#31](https://github.com/vishwanathj/ocp_lab.ai/issues/31) lists what else changes.
-- **Review order:** once the fix passes, locally and in CI, a second person or an independent agent
+- **Review order:** once the change passes, locally and in CI, a second person or an independent agent
   reviews it, and its findings are fixed. Then ask CodeRabbit with `@coderabbitai review`, so it reviews
   the finished change. Its review of the last commit is needed in most cases; merging without it
   (`ALLOW_SKIPPED_REVIEW=1`, below) is an occasional exception, the maintainer's call.
