@@ -346,13 +346,13 @@ def test_a_staged_scan_with_a_bad_index_on_standard_input_cannot_run(any_repo, m
     assert "standard input" in result.output, result.output
 
 
-@pytest.mark.parametrize("setting", [None, "index.skipHash", "feature.manyFiles"])
-def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run(any_repo, setting):
-    # With index.skipHash, git writes zeros in place of the checksum. An index cut short inside a run of
-    # zeros (an entry with no file times, as `update-index --cacheinfo` or a merge writes) ends the same
-    # way, but its last file, the one with the token here, is gone. Where a setting says the checksum is
-    # blank, only git's message while it reads the index gives the cut away.
-    repo = any_repo
+def cut_short_where_it_ends_in_zeros(repo, setting):
+    """The whole index, with a token in its last file, and the index cut short inside a run of zeros.
+
+    With index.skipHash, git writes zeros in place of the checksum. An index cut short inside a run of
+    zeros (an entry with no file times, as `update-index --cacheinfo` or a merge writes) ends the same
+    way, but its last file, the one with the token here, is gone. Where a setting says the checksum is
+    blank, only git's message while it reads the index gives the cut away."""
     if setting:
         git(repo, "config", setting, "true")
     commit(repo, "README", "base\n")
@@ -368,10 +368,26 @@ def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run
     # way, the scan can't run.
     end = whole.index(b"zz_token.yml")
     cuts = [k for k in range(13 + n, end) if whole[k - n:k] == bytes(n)]
-    sent = whole[:max(cuts)] if cuts else whole[:end] + bytes(n)
+    return whole, whole[:max(cuts)] if cuts else whole[:end] + bytes(n)
+
+
+@pytest.mark.parametrize("setting", [None, "index.skipHash", "feature.manyFiles"])
+def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run(any_repo, setting):
+    repo = any_repo
+    whole, sent = cut_short_where_it_ends_in_zeros(repo, setting)
     result = scan_with_index(repo, sent, sent_hash=hash_of(repo, whole))
     assert_cannot_run(result)
     assert "standard input" in result.output, result.output
+
+
+@pytest.mark.parametrize("setting", [None, "index.skipHash", "feature.manyFiles"])
+def test_a_staged_scan_by_hand_of_an_index_cut_short_where_it_ends_in_zeros_cannot_run(any_repo, setting):
+    # By hand there is no hash: with either setting, git's message while it reads the index is the only
+    # check left (issue #48).
+    repo = any_repo
+    _, cut = cut_short_where_it_ends_in_zeros(repo, setting)
+    (repo / ".git" / "index").write_bytes(cut)
+    assert_cannot_run(scan(repo, "--staged"))
 
 
 def zeros_from_inside_the_last_entry(whole, n):
