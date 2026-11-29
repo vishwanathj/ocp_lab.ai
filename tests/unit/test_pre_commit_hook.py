@@ -468,22 +468,27 @@ def test_make_ignores_shellflags_in_the_environment(repo, target):
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
 
 
-@pytest.mark.parametrize("name", ["GNUmakefile", "makefile"])
+@pytest.mark.parametrize("name", ["GNUmakefile", "makefile", "Makefile.sh"])
 def test_the_hook_reads_only_the_projects_makefile(repo, name):
     # make reads GNUmakefile, then makefile, before Makefile: one added to the checkout (by a pull
     # request, say) would replace the scan for every clone (review of #48). On a Mac, makefile and
-    # Makefile are the same file.
+    # Makefile are the same file. A Makefile.sh newer than the Makefile, as a checkout or pull leaves
+    # it, is copied over the Makefile by a built-in rule before make reads it (review of the fix).
     repo, env = repo
     if (repo / name).exists():
         pytest.skip(f"{name} is Makefile on this filesystem")
     setup(repo, env)
+    makefile = (repo / "Makefile").read_text()
     (repo / name).write_text("secrets-staged:\n\t@true\n")
+    later = (repo / "Makefile").stat().st_mtime + 60
+    os.utime(repo / name, (later, later))
     result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
     assert result.returncode != 0
     assert "commit blocked" in result.output
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
     assert commits(repo, env) == "0"
     assert (repo / name).exists(), "the hook must not delete it: the file is the user's"
+    assert (repo / "Makefile").read_text() == makefile
 
 
 def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):
