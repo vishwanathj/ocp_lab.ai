@@ -247,8 +247,10 @@ Known limits:
 - The hook refuses wherever the git data is partly outside the checkout, which is all the container can
   see: a **git worktree**, a clone made with `--shared`, `--reference` or `--separate-git-dir`, and a
   submodule. Use a normal clone.
-- With `index.skipHash` or `feature.manyFiles` on, git leaves the index's checksum blank, so the scan can
-  tell that the index it got is damaged only from git's own messages.
+- With `index.skipHash` or `feature.manyFiles` on, git leaves the index's checksum blank, and can read a
+  damaged index without a word. The hook sends git's hash of the index with it, so damage on the way is
+  caught; `make secrets-staged` run by hand has no such hash, and may scan a damaged index (on a Mac,
+  one read through the file share) and miss a token.
 - On a Mac, podman's containers see the checkout through a file share that can lag a few seconds behind.
   The hook sends the index and names the last commit itself
   ([#46](https://github.com/vishwanathj/ocp_lab.ai/issues/46)), but `make secrets` and
