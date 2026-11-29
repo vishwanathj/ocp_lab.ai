@@ -1,9 +1,12 @@
 # Every target runs its tools inside the dev container (see Containerfile).
 # Prerequisites on the host: podman (or docker), make and git.
 
-# make 4 takes .SHELLFLAGS from the environment, where `-c true` would turn every recipe, the scans
-# included, into "do nothing" (issue #48). Set first, before any $(shell ...) below runs.
+# make 3.82 and later take .SHELLFLAGS from the environment, where `-c true` would turn every recipe,
+# the scans included, into "do nothing" (issue #48). Set first, before any $(shell ...) below runs.
 .SHELLFLAGS := -c
+# make would otherwise remake this file before reading it: a built-in rule copies a newer Makefile.sh
+# over it (issue #48).
+Makefile: ;
 
 ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 # Checked only by targets that use the container, so `make setup` and `make help` work without one.

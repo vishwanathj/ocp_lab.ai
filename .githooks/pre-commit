@@ -30,8 +30,9 @@ case $(git rev-parse --path-format=absolute --git-common-dir) in
 esac
 [ ! -e "$(git rev-parse --git-path objects/info/alternates)" ] || blocked "$outside"
 
-# make takes options, variables and extra makefiles from these, and git hands the hook the caller's
-# environment: a `git commit` in a recipe of `make -i` would ignore the scan's failure (issue #48).
+# make takes options, variables and extra makefiles from these (MAKELEVEL only changes its messages),
+# and git hands the hook the caller's environment: a `git commit` in a recipe of `make -i` would ignore
+# the scan's failure (issue #48).
 # -f: a GNUmakefile or makefile in the checkout would be read in place of the Makefile.
 unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKELEVEL
 make -f Makefile --no-print-directory -s secrets-staged STDIN_INDEX=1 HEAD_COMMIT="$head" INDEX_HASH="$index_hash" <"$index" ||
