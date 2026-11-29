@@ -259,7 +259,8 @@ Known limits:
 - Only `git commit` runs the hook. `--amend` scans only the new changes, and merges, `cherry-pick`,
   `rebase`, `revert` and `git am` aren't scanned locally; CI scans all of them.
 - A branch created before the hook existed has no `.githooks/`, so git runs no hook there, silently.
-  Rebase it on `main`. The same goes for a sparse checkout that leaves `.githooks/` out.
+  Rebase it on `main`. A sparse checkout that leaves `.githooks/` out has no hook either: add
+  `.githooks/` to it, or run `git sparse-checkout disable`.
 - The hook trusts the programs it's given and the shell it runs in: `ENGINE` set to something that isn't
   podman or docker, a fake `podman` or `make` first in your `PATH`, an exported shell function or
   `SHELLOPTS` would "run" the scan and let anything through. Like `--no-verify`, that is a choice, not an
