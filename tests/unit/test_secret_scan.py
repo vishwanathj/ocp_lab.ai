@@ -309,7 +309,7 @@ def broken_index(repo):
 
 
 def cut_short(repo):
-    # git reads half an index as an empty one: an error message, but exit 0 and "everything deleted".
+    # git reads a cut-short index as the entries before the cut: an error message, but exit 0.
     whole = (repo / ".git" / "index").read_bytes()
     return whole[:len(whole) // 2]
 
@@ -332,6 +332,41 @@ def test_a_staged_scan_with_a_bad_index_on_standard_input_cannot_run(any_repo, m
     result = scan_with_index(repo, make_index(repo))
     assert_cannot_run(result)
     assert "standard input" in result.output, result.output
+
+
+def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run(repo):
+    # With index.skipHash, git writes zeros in place of the checksum. An index cut short inside a run of
+    # zeros (an entry with no file times, as `update-index --cacheinfo` or a merge writes) ends the same
+    # way, but its last file, the one with the token here, is gone.
+    commit(repo, "README", "base\n")
+    (repo / "token.txt").write_text(f"offline_token: {fake_offline_token()}\n")
+    blob = git_out(repo, "hash-object", "-w", "token.txt").strip()
+    (repo / "token.txt").unlink()
+    git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},zz_token.yml")
+    whole = (repo / ".git" / "index").read_bytes()
+    n = hash_size(repo)
+    cut = max(k for k in range(13 + n, len(whole) - n) if whole[k - n:k] == bytes(n))
+    result = scan_with_index(repo, whole[:cut])
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
+
+
+@pytest.mark.parametrize("setting", ["index.skipHash", "feature.manyFiles"])
+@pytest.mark.parametrize("staged", ["a token", "a clean file"])
+def test_the_staged_scan_reads_an_index_without_a_checksum(any_repo, tmp_path, setting, staged):
+    # Both settings make git write zeros in place of the index's checksum: nothing to check, but the
+    # scan must still read it, rather than block every commit.
+    repo = any_repo
+    git(repo, "config", setting, "true")
+    commit(repo, "README", "base\n")
+    text = f"offline_token: {fake_offline_token()}\n" if staged == "a token" else "name: clean\n"
+    sent = index_with(repo, tmp_path, "vars.yml", text)
+    assert sent[-hash_size(repo):] == bytes(hash_size(repo)), "git wrote a checksum after all"
+    result = scan_with_index(repo, sent, "--head", git_out(repo, "rev-parse", "HEAD").strip())
+    if staged == "a token":
+        assert_blocked_by(result, "offline-token")
+    else:
+        assert_passes(result)
 
 
 def test_the_staged_scan_compares_with_the_last_commit_it_is_given(repo, tmp_path):

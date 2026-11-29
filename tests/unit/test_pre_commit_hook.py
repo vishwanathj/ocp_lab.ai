@@ -291,6 +291,50 @@ def test_the_hook_refuses_in_a_worktree(repo, tmp_path):
     assert "outside this checkout" in result.output, result.output
 
 
+def test_the_hook_refuses_in_a_clone_that_borrows_another_ones_objects(repo, tmp_path):
+    # `git clone --shared` (or `--reference`) keeps reading objects from the other clone, which the
+    # container can't see; trying again wouldn't help, so the hook says why.
+    repo, env = repo
+    assert run(repo, env, "git", "add", ".").returncode == 0
+    assert run(repo, env, "git", "commit", "-q", "-m", "the hook and its files").returncode == 0
+    clone = tmp_path / "shared"
+    assert run(repo, env, "git", "clone", "-q", "--shared", str(repo), str(clone)).returncode == 0
+    setup(clone, env)
+    result = commit(clone, env, "playbook.yml", "name: clean\n")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert "outside this checkout" in result.output, result.output
+
+
+def test_the_hook_lets_a_clean_commit_through_after_a_committed_token(repo):
+    # The scan compares with the last commit the hook names; with none, it would read the token again.
+    repo, env = repo
+    assert commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n").returncode == 0
+    setup(repo, env)
+    result = commit(repo, env, "playbook.yml", "name: clean\n")
+    assert result.returncode == 0, result.output
+    assert commits(repo, env) == "2"
+
+
+@pytest.mark.parametrize("variable", ["HEAD_COMMIT", "STDIN_INDEX"])
+def test_make_secrets_staged_by_hand_ignores_the_hooks_settings_in_the_environment(repo, variable):
+    # Only the hook passes these, on make's command line. Taken from the environment, a stale last
+    # commit could hide a token, and STDIN_INDEX would read the terminal instead of the index.
+    repo, env = repo
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    assert commit(repo, env, "README", "base\n").returncode == 0
+    assert run(repo, env, "git", "switch", "-q", "-c", "other").returncode == 0
+    assert commit(repo, env, "vars.yml", token_line).returncode == 0  # the hook isn't on yet
+    other = run(repo, env, "git", "rev-parse", "HEAD").stdout.strip()
+    assert run(repo, env, "git", "switch", "-q", "main").returncode == 0
+    (repo / "vars.yml").write_text(token_line)
+    assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+    env = {**env, variable: other if variable == "HEAD_COMMIT" else "1"}
+    result = run(repo, env, "make", "--no-print-directory", "-s", "secrets-staged")
+    assert result.returncode != 0
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+
+
 def test_the_hook_lets_a_clean_commit_through_when_the_container_sees_older_copies(repo):
     # Passes today; it guards against a fix that blocks every commit on a Mac.
     repo, env = repo
