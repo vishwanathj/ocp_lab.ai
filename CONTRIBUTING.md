@@ -259,7 +259,12 @@ Known limits:
 - Only `git commit` runs the hook. `--amend` scans only the new changes, and merges, `cherry-pick`,
   `rebase`, `revert` and `git am` aren't scanned locally; CI scans all of them.
 - A branch created before the hook existed has no `.githooks/`, so git runs no hook there, silently.
-  Rebase it on `main`.
+  Rebase it on `main`. The same goes for a sparse checkout that leaves `.githooks/` out.
+- The hook trusts the container engine it's given: `ENGINE` set to something that isn't podman or docker,
+  or a fake `podman` first in your `PATH`, would "run" the scan and let anything through. Like
+  `--no-verify`, that is a choice, not an accident. (The hook clears make's own settings, such as
+  `MAKEFLAGS`, which a parent `make` passes on without asking:
+  [#48](https://github.com/vishwanathj/ocp_lab.ai/issues/48).)
 - Neither scan reads plain UTF-16 files, which some Windows tools write: the NUL byte between letters
   breaks every rule. (A file marked `working-tree-encoding` in `.gitattributes` is read, because git stores
   it as UTF-8.) Neither looks inside zip files or other archives yet
