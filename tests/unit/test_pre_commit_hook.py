@@ -262,6 +262,35 @@ def test_the_hook_blocks_a_token_when_the_container_sees_an_older_last_commit(re
     assert commits(repo, env) == "2"
 
 
+def test_the_hook_blocks_a_token_in_the_first_commit_of_a_new_branch_when_the_container_sees_the_old_one(repo):
+    # A new (orphan) branch has no last commit yet; seen from the container, HEAD may still be the old
+    # branch, which holds the token already, so compared with it nothing would look added.
+    repo, env = repo
+    assert commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n").returncode == 0
+    setup(repo, env)
+    env = {**env, "FAKE_ENGINE_STALE": stale_view(repo, ("HEAD", "HEAD"))}
+    assert run(repo, env, "git", "checkout", "-q", "--orphan", "fresh").returncode == 0
+    result = run(repo, env, "git", "commit", "-q", "-m", "first commit on fresh")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert run(repo, env, "git", "rev-parse", "-q", "--verify", "fresh").returncode != 0
+
+
+def test_the_hook_refuses_in_a_worktree(repo, tmp_path):
+    # A worktree's git data is in the main repository, outside what the container sees.
+    repo, env = repo
+    setup(repo, env)
+    assert run(repo, env, "git", "add", ".").returncode == 0
+    assert run(repo, env, "git", "commit", "-q", "--no-verify", "-m", "the hook and its files").returncode == 0
+    worktree = tmp_path / "wt"
+    assert run(repo, env, "git", "worktree", "add", "-q", str(worktree)).returncode == 0
+    result = commit(worktree, env, "playbook.yml", "name: clean\n")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert "outside this checkout" in result.output, result.output
+
+
 def test_the_hook_lets_a_clean_commit_through_when_the_container_sees_older_copies(repo):
     # Passes today; it guards against a fix that blocks every commit on a Mac.
     repo, env = repo
