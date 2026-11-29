@@ -405,6 +405,15 @@ def test_a_staged_scan_whose_index_doesnt_match_the_hash_it_was_given_cannot_run
     result = scan_with_index(repo, sent, "--head", git_out(repo, "rev-parse", "HEAD").strip(),
                              sent_hash=hash_of(repo, whole))
     assert_cannot_run(result)
+    # The hash check, not the checksum, which a cut-short index fails too.
+    assert "standard input" in result.output and "hash" in result.output, result.output
+
+
+def test_a_staged_scan_given_an_index_hash_without_standard_input_cannot_run(repo):
+    # The hash is of the index on standard input; ignored, a wrong one would go unnoticed.
+    stage(repo, "playbook.yml", "name: clean\n")
+    result = scan(repo, "--staged", "--index-hash", "0" * 40)
+    assert_cannot_run(result)
     assert "standard input" in result.output, result.output
 
 

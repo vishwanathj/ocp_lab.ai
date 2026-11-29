@@ -388,7 +388,7 @@ def test_the_hook_lets_a_clean_commit_through_after_a_committed_token(repo):
     assert commits(repo, env) == "2"
 
 
-@pytest.mark.parametrize("variable", ["HEAD_COMMIT", "STDIN_INDEX"])
+@pytest.mark.parametrize("variable", ["HEAD_COMMIT", "STDIN_INDEX", "INDEX_HASH"])
 def test_make_secrets_staged_by_hand_ignores_the_hooks_settings_in_the_environment(repo, variable):
     # Only the hook passes these, on make's command line. Taken from the environment, a stale last
     # commit could hide a token, and STDIN_INDEX would read the terminal instead of the index.
@@ -401,10 +401,25 @@ def test_make_secrets_staged_by_hand_ignores_the_hooks_settings_in_the_environme
     assert run(repo, env, "git", "switch", "-q", "main").returncode == 0
     (repo / "vars.yml").write_text(token_line)
     assert run(repo, env, "git", "add", "vars.yml").returncode == 0
-    env = {**env, variable: other if variable == "HEAD_COMMIT" else "1"}
+    env = {**env, variable: {"HEAD_COMMIT": other, "STDIN_INDEX": "1", "INDEX_HASH": "0" * 40}[variable]}
     result = run(repo, env, "make", "--no-print-directory", "-s", "secrets-staged")
     assert result.returncode != 0
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+
+
+def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):
+    # 2,000 files make an index of about 150 KiB, more than a pipe passes at once (64 KiB on Linux):
+    # all of it must reach the scan, or every commit in a larger repository would be blocked.
+    repo, env = repo
+    setup(repo, env)
+    (repo / "many").mkdir()
+    for i in range(2000):
+        (repo / "many" / f"file-{i:04}.txt").write_text(f"line {i}\n")
+    assert run(repo, env, "git", "add", "many").returncode == 0
+    assert (repo / ".git" / "index").stat().st_size > 64 * 1024
+    result = run(repo, env, "git", "commit", "-q", "-m", "add many files")
+    assert result.returncode == 0, result.output
+    assert commits(repo, env) == "1"
 
 
 def test_the_hook_lets_a_clean_commit_through_when_the_container_sees_older_copies(repo):
