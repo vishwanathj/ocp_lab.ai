@@ -143,6 +143,14 @@ def commits(repo, env):
     return run(repo, env, "git", "rev-list", "--all", "--count").stdout.strip()
 
 
+def test_make_with_no_target_shows_the_help(repo):
+    # The Makefile's empty rule for itself (issue #48) comes first, and make runs the first rule it reads.
+    repo, env = repo
+    result = run(repo, env, "make")
+    assert result.returncode == 0, result.output
+    assert re.search(r"^  secrets-staged +Scan what is staged", result.output, re.M), result.output
+
+
 def test_make_setup_points_git_at_the_hooks(repo):
     repo, env = repo
     setup(repo, env)
@@ -405,6 +413,91 @@ def test_make_secrets_staged_by_hand_ignores_the_hooks_settings_in_the_environme
     result = run(repo, env, "make", "--no-print-directory", "-s", "secrets-staged")
     assert result.returncode != 0
     assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+
+
+# make reads its options from these variables in the environment, and git passes the caller's
+# environment on to the hook: say, a `git commit` in a recipe of `make -i` (issue #48). Each one below let
+# a token through: i, -i and --ignore-errors ignore the scan's failure, n and t skip the scan, and a
+# variable (on its own, or with e from the environment) replaces the Makefile's way of running it.
+# GNUMAKEFLAGS needs make 4, as in the dev container (a Mac has 3.81). MFLAGS and MAKELEVEL let nothing
+# through today, but make sets them for every command it runs.
+MAKE_SETTINGS = {
+    "MAKEFLAGS=i": {"MAKEFLAGS": "i"},
+    "MAKEFLAGS=-i": {"MAKEFLAGS": "-i"},
+    "MAKEFLAGS=--ignore-errors": {"MAKEFLAGS": "--ignore-errors"},
+    "MAKEFLAGS=n": {"MAKEFLAGS": "n"},
+    "MAKEFLAGS=t": {"MAKEFLAGS": "t"},
+    "a variable in MAKEFLAGS": {"MAKEFLAGS": "RUN=true"},
+    "MAKEFLAGS=e, with a variable": {"MAKEFLAGS": "e", "RUN": "true"},
+    "GNUMAKEFLAGS=i": {"GNUMAKEFLAGS": "i"},
+    "MFLAGS=-i": {"MFLAGS": "-i"},
+    "MAKEFILES": {"MAKEFILES": "{extra}"},  # {extra}: a file of make settings, made by the test
+    "MAKELEVEL": {"MAKELEVEL": "1"},
+}
+
+
+@pytest.mark.parametrize("setting", MAKE_SETTINGS)
+@pytest.mark.parametrize("staged", ["a token", "a clean file"])
+def test_the_hook_ignores_makes_own_settings_in_the_environment(repo, tmp_path, setting, staged):
+    # The clean file shows the hook clears them rather than refusing to run with them set.
+    repo, env = repo
+    setup(repo, env)
+    extra = tmp_path / "extra.mk"  # what MAKEFILES names, read before the Makefile
+    extra.write_text("override RUN = true\n")
+    env = {**env, **{k: v.format(extra=extra) for k, v in MAKE_SETTINGS[setting].items()}}
+    if staged == "a token":
+        result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+        assert result.returncode != 0
+        assert "commit blocked" in result.output
+        assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+        assert commits(repo, env) == "0"
+    else:
+        result = commit(repo, env, "vars.yml", "name: clean\n")
+        assert result.returncode == 0, result.output
+        assert commits(repo, env) == "1"
+
+
+@pytest.mark.parametrize("target", ["secrets-staged", "secrets"])
+def test_make_ignores_shellflags_in_the_environment(repo, target):
+    # make 4 reads .SHELLFLAGS from the environment, and `-c true` turns every recipe into "do nothing".
+    # git runs the hook with /bin/sh: dash (as in the dev container) drops names with a dot, bash (Fedora,
+    # RHEL, Arch) passes them on. So make runs here without a shell in between (review of #48). CI runs
+    # `make secrets`, so the token is committed for that one, before the hook is on.
+    repo, env = repo
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    if target == "secrets":
+        assert commit(repo, env, "vars.yml", token_line).returncode == 0
+    else:
+        (repo / "vars.yml").write_text(token_line)
+        assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+    env = {**env, ".SHELLFLAGS": "-c true"}
+    result = run(repo, env, "make", "--no-print-directory", "-s", target)
+    assert result.returncode != 0
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+
+
+@pytest.mark.parametrize("name", ["GNUmakefile", "makefile", "Makefile.sh"])
+def test_the_hook_reads_only_the_projects_makefile(repo, name):
+    # make reads GNUmakefile, then makefile, before Makefile: one added to the checkout (by a pull
+    # request, say) would replace the scan for every clone (review of #48). On a Mac, makefile and
+    # Makefile are the same file. A Makefile.sh newer than the Makefile, as a checkout or pull leaves
+    # it, is copied over the Makefile by a built-in rule before make reads it (review of the fix).
+    repo, env = repo
+    if (repo / name).exists():
+        pytest.skip(f"{name} is Makefile on this filesystem")
+    setup(repo, env)
+    makefile = (repo / "Makefile").read_text()
+    (repo / name).write_text("secrets-staged:\n\t@true\n")
+    # The Makefile older, not the other file newer: a file from the future makes make remake it in a loop.
+    earlier = (repo / name).stat().st_mtime - 60
+    os.utime(repo / "Makefile", (earlier, earlier))
+    result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "0"
+    assert (repo / name).exists(), "the hook must not delete it: the file is the user's"
+    assert (repo / "Makefile").read_text() == makefile
 
 
 def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):
