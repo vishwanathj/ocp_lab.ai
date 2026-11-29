@@ -19,6 +19,7 @@ The short version. Each links to the entries it came from.
 - A test that expects a failure must check why it failed; with built-in rules, check your own rule fired — [L11](#l11).
 - A fake must be as limited as what it replaces; run the real thing once. A check that couldn't look must say so — [L12](#l12).
 - Where the tests can do more than the real thing (write where it can't), test the limit; break the fix on purpose to see a test fail — [L16](#l16).
+- A container on a Mac sees files through a share that can lag; hand it what it must get right, and check a file is whole before trusting it — [L17](#l17).
 - Before writing tests, list every form the input takes and every way the tool skips; review the tests before approval — [L13](#l13).
 - A setting a tool accepts isn't a setting it applies; check where it says so (source, logs, a real run) — [L14](#l14).
 - A tool's exit code says what it decided, not whether it saw everything; read its log for errors too — [L15](#l15).
@@ -38,6 +39,14 @@ the entry. A lesson that happens twice must become `Guarded`.
 ## Entries
 
 Newest first. Use the template in [CONTRIBUTING.md](../CONTRIBUTING.md#lessons-learned).
+
+### <a id="l17"></a>L17 · 2026-11-29: On a Mac, the hook scanned the previous commit's index
+**Tags:** Verification · Security · AI — **Status:** Guarded ([test_pre_commit_hook.py](../tests/unit/test_pre_commit_hook.py): the fake engine's `FAKE_ENGINE_STALE` shows the container older copies; [test_secret_scan.py](../tests/unit/test_secret_scan.py): a damaged index on standard input can't run)
+- **Issue:** The independent review of [#34](https://github.com/vishwanathj/ocp_lab.ai/issues/34)'s fix found that on a Mac with podman, a clean `git commit -a` followed at once by one that adds a token let the token through with "no leaks found", every time ([#46](https://github.com/vishwanathj/ocp_lab.ai/issues/46)). podman runs containers in a Linux virtual machine, which sees the checkout through a file share, and the share can hand the container the copy of a file from a few seconds before. git rewrites the index and the branch at the same paths, so the scan read the previous commit's. Writing the tests found a second gap: git 2.47 reads half an index as an empty one, "everything deleted", and exits 0, and it doesn't check the index's checksum, so a changed byte goes unnoticed too.
+- **Why it stayed hidden:** the tests and CI run on Linux, where the container reads the files directly. The hook had been run by hand on a Mac, but always with a pause between commits. The fake engine maps `/work` to the real folder, so its view was always current.
+- **Resolution:** the hook sends the index on standard input (`podman run -i`) and names the last commit (or `none`); the scan checks the index's checksum and refuses a last commit it doesn't have. On the Mac, 6 of 6 token commits made right after a clean one were blocked. The independent review found five broken versions of the fix that passed every test, among them a checksum check for SHA-1 only, which lets half an index through in a SHA-256 repository; the tests now catch each.
+- **Prevention:** the tests above (Guarded). `make secrets` run by hand on a Mac is a documented limit in [CONTRIBUTING.md](../CONTRIBUTING.md#secrets).
+- **Lesson:** a container on a Mac doesn't read your files directly. Hand it what it must get exactly right, rather than a path, and check that a file is whole before trusting what a tool reads from it: "no error" can mean "read nothing". Make the fake as slow to see changes as the real thing.
 
 ### <a id="l16"></a>L16 · 2026-11-28: A broken fix passed every test because the test repositories could be written to
 **Tags:** Verification · Security · AI — **Status:** Guarded ([test_secret_scan.py](../tests/unit/test_secret_scan.py): `test_the_staged_scan_writes_nothing_into_the_repository` and `test_the_staged_scan_leaves_no_temporary_files`)
