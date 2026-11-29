@@ -244,8 +244,11 @@ revoke the secret first, then ask a maintainer to remove it from the history or 
 `.gitleaksignore` file.
 
 Known limits:
-- The hook refuses in a **git worktree**, or a clone made with `--shared` or `--reference`, whose git data
-  is partly outside what the container can see; use a normal clone.
+- The hook refuses wherever the git data is partly outside the checkout, which is all the container can
+  see: a **git worktree**, a clone made with `--shared`, `--reference` or `--separate-git-dir`, and a
+  submodule. Use a normal clone.
+- With `index.skipHash` or `feature.manyFiles` on, git leaves the index's checksum blank, so the scan can
+  tell that the index it got is damaged only from git's own messages.
 - On a Mac, podman's containers see the checkout through a file share that can lag a few seconds behind.
   The hook sends the index and names the last commit itself
   ([#46](https://github.com/vishwanathj/ocp_lab.ai/issues/46)), but `make secrets` and
