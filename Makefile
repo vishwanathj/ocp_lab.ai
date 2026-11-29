@@ -5,8 +5,9 @@
 # the scans included, into "do nothing" (issue #48). Set first, before any $(shell ...) below runs.
 .SHELLFLAGS := -c
 # make would otherwise remake this file before reading it: a built-in rule copies a newer Makefile.sh
-# over it (issue #48).
+# over it (issue #48). As the first rule, it would also be what a bare `make` runs.
 Makefile: ;
+.DEFAULT_GOAL := help
 
 ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 # Checked only by targets that use the container, so `make setup` and `make help` work without one.
