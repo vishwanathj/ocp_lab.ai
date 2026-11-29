@@ -143,6 +143,14 @@ def commits(repo, env):
     return run(repo, env, "git", "rev-list", "--all", "--count").stdout.strip()
 
 
+def test_make_with_no_target_shows_the_help(repo):
+    # The Makefile's empty rule for itself (issue #48) comes first, and make runs the first rule it reads.
+    repo, env = repo
+    result = run(repo, env, "make")
+    assert result.returncode == 0, result.output
+    assert re.search(r"^  secrets-staged +Scan what is staged", result.output, re.M), result.output
+
+
 def test_make_setup_points_git_at_the_hooks(repo):
     repo, env = repo
     setup(repo, env)
@@ -480,8 +488,9 @@ def test_the_hook_reads_only_the_projects_makefile(repo, name):
     setup(repo, env)
     makefile = (repo / "Makefile").read_text()
     (repo / name).write_text("secrets-staged:\n\t@true\n")
-    later = (repo / "Makefile").stat().st_mtime + 60
-    os.utime(repo / name, (later, later))
+    # The Makefile older, not the other file newer: a file from the future makes make remake it in a loop.
+    earlier = (repo / name).stat().st_mtime - 60
+    os.utime(repo / "Makefile", (earlier, earlier))
     result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
     assert result.returncode != 0
     assert "commit blocked" in result.output
