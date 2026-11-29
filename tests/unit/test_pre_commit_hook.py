@@ -423,7 +423,7 @@ MAKE_SETTINGS = {
     "MAKEFLAGS=e, with a variable": {"MAKEFLAGS": "e", "RUN": "true"},
     "GNUMAKEFLAGS=i": {"GNUMAKEFLAGS": "i"},
     "MFLAGS=-i": {"MFLAGS": "-i"},
-    "MAKEFILES": {"MAKEFILES": "{extra}"},
+    "MAKEFILES": {"MAKEFILES": "{extra}"},  # {extra}: a file of make settings, made by the test
     "MAKELEVEL": {"MAKELEVEL": "1"},
 }
 
@@ -447,6 +447,35 @@ def test_the_hook_ignores_makes_own_settings_in_the_environment(repo, tmp_path, 
         result = commit(repo, env, "vars.yml", "name: clean\n")
         assert result.returncode == 0, result.output
         assert commits(repo, env) == "1"
+
+
+def test_make_secrets_staged_ignores_shellflags_in_the_environment(repo):
+    # make 4 reads .SHELLFLAGS from the environment, and `-c true` turns every recipe into "do nothing".
+    # git runs the hook with /bin/sh: dash (as in the dev container) drops names with a dot, bash (Fedora,
+    # RHEL, Arch) passes them on. So make runs here without a shell in between (review of #48).
+    repo, env = repo
+    token_line = f"offline_token: {fake_offline_token()}\n"
+    (repo / "vars.yml").write_text(token_line)
+    assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+    env = {**env, ".SHELLFLAGS": "-c true"}
+    result = run(repo, env, "make", "--no-print-directory", "-s", "secrets-staged")
+    assert result.returncode != 0
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+
+
+@pytest.mark.parametrize("name", ["GNUmakefile", "makefile"])
+def test_the_hook_reads_only_the_projects_makefile(repo, name):
+    # make reads GNUmakefile, then makefile, before Makefile: one added to the checkout (by a pull
+    # request, say) would replace the scan for every clone (review of #48). On a Mac, makefile and
+    # Makefile are the same file.
+    repo, env = repo
+    setup(repo, env)
+    (repo / name).write_text("secrets-staged:\n\t@true\n")
+    result = commit(repo, env, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert result.returncode != 0
+    assert "commit blocked" in result.output
+    assert re.search(r"^RuleID:\s+offline-token$", result.output, re.M), result.output
+    assert commits(repo, env) == "0"
 
 
 def test_the_hook_lets_a_clean_commit_through_with_an_index_larger_than_a_pipe_holds(repo):
