@@ -43,8 +43,9 @@ found after that cost another round of review, so before writing them:
   string inside JSON, that string escaped again, YAML or base64. Write a test for each.
 - **Read how the tool you rely on decides to skip.** Check its documentation or source for input it
   ignores, and for cases where it finds nothing and still reports success. Test each one.
-- **Get the tests reviewed before they're approved:** CodeRabbit, plus a second person or an independent
-  agent. Ask them whether any test could pass for the wrong reason, and what input it doesn't cover.
+- **Get the tests reviewed before they're approved,** by a second person or an independent agent. Ask
+  them whether any test could pass for the wrong reason, and what input it doesn't cover. CodeRabbit
+  reviews later, once the fix is in (see [Merging](#merging)): Red tests fail on purpose.
 
 ## Setting up
 
@@ -110,6 +111,10 @@ Each role is described in more detail when it is first needed in the project.
   self-reviewing against the PR template's checklist, and **only when CI is green**. The override
   replaces the missing approval, never a failing check. When a second maintainer joins, every PR gets
   a real approval; [#31](https://github.com/vishwanathj/ocp_lab.ai/issues/31) lists what else changes.
+- **Review order:** once the fix passes, locally and in CI, a second person or an independent agent
+  reviews it, and its findings are fixed. Then ask CodeRabbit with `@coderabbitai review`, so it reviews
+  the finished change. Its review of the last commit is needed in most cases; merging without it
+  (`ALLOW_SKIPPED_REVIEW=1`, below) is an occasional exception, the maintainer's call.
 - **Read a check, not just its color.** A green check can mean "skipped": CodeRabbit marks a review it
   didn't run as a success, with the description "Review skipped…". A skipped review isn't a review; ask
   for one by commenting `@coderabbitai review`.
