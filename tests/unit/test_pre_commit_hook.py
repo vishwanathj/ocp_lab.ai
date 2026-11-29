@@ -81,6 +81,13 @@ for arg in env_args:  # mapped after every -v is known
     env[key] = local(value)
 command = [local(a) for a in command]
 os.chdir(mounts["/work"])
+# With FAKE_ENGINE_STDIN_DAMAGE set to "K:N", standard input arrives cut after K bytes and filled with N
+# zeros, as if damaged on the way into the container.
+damage = os.environ.get("FAKE_ENGINE_STDIN_DAMAGE")
+if damage and stdin is None:
+    keep, zeros = map(int, damage.split(":"))
+    data = sys.stdin.buffer.read()[:keep] + bytes(zeros)
+    sys.exit(subprocess.run(command, env=env, input=data).returncode)
 sys.exit(subprocess.run(command, env=env, stdin=stdin).returncode)
 '''
 
@@ -336,6 +343,39 @@ def test_the_hook_works_with_a_blank_checksum_set_outside_the_repository(repo, w
     else:
         assert result.returncode == 0, result.output
         assert commits(repo, env) == "2"
+
+
+def test_the_hook_blocks_a_token_when_the_index_is_damaged_on_the_way_to_the_container(repo):
+    # With index.skipHash, git writes no checksum, and an index filled with zeros from inside its last
+    # entry's object ID reads, without a word from git, as the index minus that file: here, the token.
+    # The hook sends git's hash of the index with it.
+    repo, env = repo
+    setup(repo, env)
+    assert run(repo, env, "git", "config", "index.skipHash", "true").returncode == 0
+    assert commit(repo, env, "README", "base\n").returncode == 0
+    (repo / "vars.yml").write_text(f"offline_token: {fake_offline_token()}\n")
+    assert run(repo, env, "git", "add", "vars.yml").returncode == 0
+    index = (repo / ".git" / "index").read_bytes()
+    object_id = index.rindex(b"vars.yml") - 2 - 20
+    env = {**env, "FAKE_ENGINE_STDIN_DAMAGE": f"{object_id + 1}:20"}
+    result = run(repo, env, "git", "commit", "-q", "-m", "add vars.yml")
+    assert result.returncode != 0
+    assert "scan cannot run" in result.output, result.output
+    assert commits(repo, env) == "1"
+
+
+@pytest.mark.parametrize("how", ["--allow-empty", "--amend"])
+def test_the_hook_lets_a_commit_through_after_a_blank_checksum_setting_is_turned_off(repo, how):
+    # git rewrites the index only when it changes, so one written while feature.manyFiles was on keeps
+    # its blank checksum after the setting is gone.
+    repo, env = repo
+    setup(repo, env)
+    gitconfig = Path(env["HOME"]) / ".gitconfig"
+    gitconfig.write_text("[feature]\n\tmanyFiles = true\n")
+    assert commit(repo, env, "README", "base\n").returncode == 0
+    gitconfig.unlink()
+    result = run(repo, env, "git", "commit", "-q", how, "-m", "next")
+    assert result.returncode == 0, result.output
 
 
 def test_the_hook_lets_a_clean_commit_through_after_a_committed_token(repo):

@@ -258,12 +258,23 @@ def test_the_staged_scan_reads_the_index_git_names(repo, tmp_path):
 
 # On a Mac, the container sees the checkout through a file share that can hand it the copy of a file from
 # a few seconds before (issue #46). So the pre-commit hook sends the index on standard input
-# (--stdin-index) and names the last commit (--head, or `none` before the first one).
+# (--stdin-index) with git's hash of it (--index-hash), and names the last commit (--head, or `none`
+# before the first one).
 
-def scan_with_index(repo, index, *flags):
-    """A staged scan that reads `index` (bytes) on standard input."""
-    result = subprocess.run([str(SCAN), "--staged", "--stdin-index", *flags, str(repo)], env=GIT_ENV,
-                            input=index, capture_output=True)
+def hash_of(repo, data):
+    """git's hash of `data` (bytes), in the repository's format, as the hook computes it for the index."""
+    return subprocess.run(["git", "hash-object", "--stdin"], cwd=repo, env=GIT_ENV, input=data,
+                          capture_output=True, check=True).stdout.decode().strip()
+
+
+def scan_with_index(repo, index, *flags, sent_hash=None):
+    """A staged scan that reads `index` (bytes) on standard input, with its hash as the hook sends it,
+    or `sent_hash` in its place (False for none)."""
+    if sent_hash is None:
+        sent_hash = hash_of(repo, index)
+    hash_flags = ["--index-hash", sent_hash] if sent_hash else []
+    result = subprocess.run([str(SCAN), "--staged", "--stdin-index", *hash_flags, *flags, str(repo)],
+                            env=GIT_ENV, input=index, capture_output=True)
     result.output = (result.stdout + result.stderr).decode(errors="replace")
     return result
 
@@ -326,6 +337,7 @@ def a_changed_byte(repo):
 @pytest.mark.parametrize("make_index", [lambda repo: b"", broken_index, cut_short, a_changed_byte],
                          ids=["empty", "not an index", "cut short", "a changed byte"])
 def test_a_staged_scan_with_a_bad_index_on_standard_input_cannot_run(any_repo, make_index):
+    # Its hash matches here, as if the host's own index were bad: the scan's own checks must catch it.
     # .git/index holds a token too, so reading it instead would block (exit 1), not "cannot run".
     repo = any_repo
     stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
@@ -357,21 +369,73 @@ def test_a_staged_scan_with_an_index_cut_short_where_it_ends_in_zeros_cannot_run
     end = whole.index(b"zz_token.yml")
     cuts = [k for k in range(13 + n, end) if whole[k - n:k] == bytes(n)]
     sent = whole[:max(cuts)] if cuts else whole[:end] + bytes(n)
-    assert_cannot_run(scan_with_index(repo, sent))
+    result = scan_with_index(repo, sent, sent_hash=hash_of(repo, whole))
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
+
+
+def zeros_from_inside_the_last_entry(whole, n):
+    # From the second byte of the last file's object ID: git then reads an entry with no name and a
+    # made-up ID, drops it from the tree and says nothing (the review of the fix found this).
+    name = whole.rindex(b"token.txt")
+    return whole[:name - 2 - n + 1] + bytes(n)
+
+
+def a_changed_letter(whole, n):
+    # The first letter of the first file's name, as in a_changed_byte above.
+    changed = bytearray(whole)
+    changed[12 + 40 + n + 2] ^= 1
+    return bytes(changed)
+
+
+INDEX_DAMAGE = {"zeros from inside the last entry": zeros_from_inside_the_last_entry,
+                "cut short": lambda whole, n: whole[:len(whole) // 2],
+                "a changed byte": a_changed_letter}
+
+
+@pytest.mark.parametrize("damage", INDEX_DAMAGE)
+def test_a_staged_scan_whose_index_doesnt_match_the_hash_it_was_given_cannot_run(any_repo, tmp_path, damage):
+    # Whatever happens to the index between the hook and the scan, the hash shows it. With index.skipHash
+    # there is no checksum to check, and git may read a damaged index without a word.
+    repo = any_repo
+    git(repo, "config", "index.skipHash", "true")
+    commit(repo, "README", "base\n")
+    whole = index_with(repo, tmp_path, "token.txt", f"offline_token: {fake_offline_token()}\n")
+    sent = INDEX_DAMAGE[damage](whole, hash_size(repo))
+    result = scan_with_index(repo, sent, "--head", git_out(repo, "rev-parse", "HEAD").strip(),
+                             sent_hash=hash_of(repo, whole))
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
+
+
+@pytest.mark.parametrize("given", ["no hash", "a shortened hash"])
+def test_a_staged_scan_on_standard_input_without_the_whole_hash_of_what_was_sent_cannot_run(repo, tmp_path, given):
+    commit(repo, "README", "base\n")
+    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    result = scan_with_index(repo, sent, sent_hash=False if given == "no hash" else hash_of(repo, sent)[:12])
+    assert_cannot_run(result)
+    assert "standard input" in result.output, result.output
 
 
 @pytest.mark.parametrize("setting", ["index.skipHash", "feature.manyFiles"])
 @pytest.mark.parametrize("staged", ["a token", "a clean file"])
-def test_the_staged_scan_reads_an_index_without_a_checksum(any_repo, tmp_path, setting, staged):
+@pytest.mark.parametrize("how", ["standard input", "by hand"])
+def test_the_staged_scan_reads_an_index_without_a_checksum(any_repo, tmp_path, setting, staged, how):
     # Both settings make git write zeros in place of the index's checksum: nothing to check, but the
-    # scan must still read it, rather than block every commit.
+    # scan must still read it, rather than block every commit. By hand, it reads .git/index, and only
+    # the repository's config can say the checksum was left blank.
     repo = any_repo
     git(repo, "config", setting, "true")
     commit(repo, "README", "base\n")
     text = f"offline_token: {fake_offline_token()}\n" if staged == "a token" else "name: clean\n"
-    sent = index_with(repo, tmp_path, "vars.yml", text)
+    if how == "standard input":
+        sent = index_with(repo, tmp_path, "vars.yml", text)
+        result = scan_with_index(repo, sent, "--head", git_out(repo, "rev-parse", "HEAD").strip())
+    else:
+        stage(repo, "vars.yml", text)
+        sent = (repo / ".git" / "index").read_bytes()
+        result = scan(repo, "--staged")
     assert sent[-hash_size(repo):] == bytes(hash_size(repo)), "git wrote a checksum after all"
-    result = scan_with_index(repo, sent, "--head", git_out(repo, "rev-parse", "HEAD").strip())
     if staged == "a token":
         assert_blocked_by(result, "offline-token")
     else:
@@ -379,39 +443,39 @@ def test_the_staged_scan_reads_an_index_without_a_checksum(any_repo, tmp_path, s
 
 
 @pytest.mark.parametrize("value", ["yes", "1", "on"])
-def test_the_staged_scan_reads_an_index_without_a_checksum_whatever_true_is_written_as(repo, tmp_path, value):
+def test_the_staged_scan_by_hand_reads_an_index_without_a_checksum_whatever_true_is_written_as(repo, value):
     git(repo, "config", "index.skipHash", value)
     commit(repo, "README", "base\n")
-    sent = index_with(repo, tmp_path, "vars.yml", f"offline_token: {fake_offline_token()}\n")
-    assert_blocked_by(scan_with_index(repo, sent), "offline-token")
+    stage(repo, "vars.yml", f"offline_token: {fake_offline_token()}\n")
+    assert_blocked_by(scan(repo, "--staged"), "offline-token")
 
 
-def test_index_skiphash_false_overrides_feature_manyfiles(repo, tmp_path):
+def test_index_skiphash_false_overrides_feature_manyfiles_by_hand(repo):
     # git then writes a checksum, so an index whose checksum is zeros is damaged.
     git(repo, "config", "feature.manyFiles", "true")
     git(repo, "config", "index.skipHash", "false")
     commit(repo, "README", "base\n")
-    sent = index_with(repo, tmp_path, "playbook.yml", "name: clean\n")
+    stage(repo, "playbook.yml", "name: clean\n")
+    index = repo / ".git" / "index"
     n = hash_size(repo)
-    assert sent[-n:] != bytes(n), "git left the checksum blank after all"
-    result = scan_with_index(repo, sent[:-n] + bytes(n))
+    assert index.read_bytes()[-n:] != bytes(n), "git left the checksum blank after all"
+    index.write_bytes(index.read_bytes()[:-n] + bytes(n))
+    result = scan(repo, "--staged")
     assert_cannot_run(result)
-    assert "standard input" in result.output, result.output
+    assert "damaged" in result.output, result.output
 
 
-@pytest.mark.parametrize("hook_says", ["blank", "kept"])
-def test_the_staged_scan_takes_the_hooks_word_on_whether_the_checksum_is_blank(repo, tmp_path, hook_says):
-    # The repository's own config says nothing here: the setting is in the user's config, or given with
-    # `git -c`, which the container can't see. The hook asks git on the host and passes the answer.
+def test_the_staged_scan_reads_an_index_without_a_checksum_set_outside_the_repository(repo, tmp_path):
+    # The repository's own config says nothing: the setting was in the user's config, given with
+    # `git -c`, or turned off since git wrote the index. The hash shows the index is what the hook read.
     commit(repo, "README", "base\n")
-    sent = index_with(repo, tmp_path, "vars.yml", f"offline_token: {fake_offline_token()}\n")
-    n = hash_size(repo)
-    blank = sent[:-n] + bytes(n)
-    result = scan_with_index(repo, blank, "--checksum", hook_says)
-    if hook_says == "blank":
-        assert_blocked_by(result, "offline-token")
-    else:
-        assert_cannot_run(result)
+    index = tmp_path / "next-index"
+    index.write_bytes((repo / ".git" / "index").read_bytes())
+    (repo / "vars.yml").write_text(f"offline_token: {fake_offline_token()}\n")
+    git(repo, "-c", "index.skipHash=true", "add", "vars.yml", env={**GIT_ENV, "GIT_INDEX_FILE": str(index)})
+    sent = index.read_bytes()
+    assert sent[-hash_size(repo):] == bytes(hash_size(repo)), "git wrote a checksum after all"
+    assert_blocked_by(scan_with_index(repo, sent), "offline-token")
 
 
 def test_the_staged_scan_compares_with_the_last_commit_it_is_given(repo, tmp_path):
@@ -587,12 +651,13 @@ def test_the_staged_scan_on_standard_input_writes_nothing_and_leaves_nothing(rep
     commit(repo, "README", "base\n")
     STAGED_OUTCOMES[outcome](repo)
     sent = (repo / ".git" / "index").read_bytes()
+    sent_hash = hash_of(repo, sent)
     temp = tmp_path_factory.mktemp("temp")  # outside the repository, which turns read-only
     before = files_under(repo / ".git"), contents_under(repo / ".git")
     undo = read_only(repo)  # a file written and removed again would leave no trace (root ignores this)
     try:
-        result = subprocess.run([str(SCAN), "--staged", "--stdin-index", "--head",
-                                 git_out(repo, "rev-parse", "HEAD").strip(), str(repo)],
+        result = subprocess.run([str(SCAN), "--staged", "--stdin-index", "--index-hash", sent_hash,
+                                 "--head", git_out(repo, "rev-parse", "HEAD").strip(), str(repo)],
                                 env={**GIT_ENV, "TMPDIR": str(temp)}, input=sent, capture_output=True)
     finally:
         undo()
